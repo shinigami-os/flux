@@ -145,6 +145,17 @@ static void apply_manifest(const char *rootfs_dir, int *boot_pending) {
         const char *category = line;
         const char *target = sp + 1;
 
+        if (strcmp(category, "register") == 0) {
+            // "register <package> <version>": a tool the base ships, recorded so Alpine never replaces it
+            char *ver = strchr(target, ' ');
+            if (ver) {
+                *ver++ = '\0';
+                if (flux_db_register_base(target, ver) == FLUX_ERR_NONE)
+                    flux_step("registered %s %s as part of the base", target, ver);
+            }
+            continue;
+        }
+
         char src[FLUX_MAX_PATH_LEN + 16];
         snprintf(src, sizeof(src), "%s%s", rootfs_dir, target);
 

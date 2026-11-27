@@ -598,6 +598,47 @@ int flux_db_set_auto_installed(const char *name, int auto_installed) {
     return FLUX_ERR_NONE;
 }
 
+// the base ships some tools itself (curl, xz, tar, the init, ...): they are recorded as source "base" so flux counts
+// them as installed and never upgrades or replaces them from Alpine - only a base update changes them. An entry that
+// came from Alpine (flux installed Alpine's copy over the base's) is taken over and keeps its file list.
+int flux_db_register_base(const char *name, const char *version) {
+    flux_pkg_info_t info;
+    memset(&info, 0, sizeof(info));
+    int known = flux_db_read_info(name, &info) == FLUX_ERR_NONE;
+    if (known && strcmp(info.source, "alpine") != 0 && strcmp(info.source, "base") != 0) return FLUX_ERR_NONE; // a kira-* package of the same name keeps its entry
+
+    char dir[FLUX_MAX_PATH_LEN];
+    snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", name);
+    mkdir("/var/lib/flux", 0755);
+    mkdir("/var/lib/flux/installed", 0755);
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return FLUX_ERR_GENERAL;
+
+    char path[FLUX_MAX_PATH_LEN + 16];
+    snprintf(path, sizeof(path), "%s/info", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return FLUX_ERR_GENERAL;
+    if (!known) {
+        time_t now = time(NULL);
+        strftime(info.install_date, sizeof(info.install_date), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    }
+    fprintf(f, "name = %s\n", name);
+    fprintf(f, "version = %s\n", version);
+    fprintf(f, "install_date = %s\n", info.install_date);
+    fprintf(f, "auto_installed = 0\n");
+    fprintf(f, "source = base\n");
+    fclose(f);
+
+    if (!known) {
+        snprintf(path, sizeof(path), "%s/files", dir);
+        f = fopen(path, "w");
+        if (f) fclose(f);
+        snprintf(path, sizeof(path), "%s/checksums", dir);
+        f = fopen(path, "w");
+        if (f) fclose(f);
+    }
+    return FLUX_ERR_NONE;
+}
+
 // splits a git+URL#ref source into its URL and ref parts - ref is left empty if the
 // source has no #ref at all
 void flux_split_git_source(const char *url, char *out_url, size_t out_url_len,

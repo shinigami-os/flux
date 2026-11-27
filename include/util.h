@@ -14,6 +14,7 @@ void trim_right(char *s);
 
 int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_count);
 int flux_db_is_installed(const char *name);
+int flux_db_register_base(const char *name, const char *version);
 int flux_db_remove(const char *name);
 int flux_db_read_info(const char *name, flux_pkg_info_t *info);
 int flux_db_set_auto_installed(const char *name, int auto_installed);
