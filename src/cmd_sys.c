@@ -211,6 +211,8 @@ int flux_sys_clean_kernel(int argc, char **argv) {
 
     if (!yes) {
         printf("Proceed? [y/N] ");
+        // musl does not flush stdout when stdin is read: without this the prompt never shows and flux looks hung
+        fflush(stdout);
         char answer[8];
         if (!fgets(answer, sizeof(answer), stdin) || (answer[0] != 'y' && answer[0] != 'Y')) {
             flux_warn("aborted");
