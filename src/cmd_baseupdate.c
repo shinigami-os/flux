@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include "../include/flux.h"
 #include "../include/util.h"
@@ -195,26 +196,37 @@ static void apply_manifest(const char *rootfs_dir, int *boot_pending) {
     sync_base_services(rootfs_dir, base_services, base_service_count);
 }
 
-static void apply_initramfs(const char *scratch, int *boot_pending) {
-    char kernel_release[128] = {0};
-    FILE *kf = popen("uname -r", "r");
-    if (!kf) return;
-    if (fgets(kernel_release, sizeof(kernel_release), kf)) strip_newline(kernel_release);
-    pclose(kf);
-    if (strlen(kernel_release) == 0) return;
-
-    char initrd_path[FLUX_MAX_PATH_LEN];
-    snprintf(initrd_path, sizeof(initrd_path), "/boot/initrd.img-%s", kernel_release);
+// the initramfs holds the modules of the kernel this base was built with: it is only written over that kernel's, if it is
+// installed. Over any other (the running one, before a kernel upgrade) it would leave a kernel that cannot load the
+// drivers its root disk needs; the kernel upgrade brings its own initramfs anyway
+static void apply_initramfs(const char *scratch, const char *rootfs_dir, int *boot_pending) {
+    char modules[FLUX_MAX_PATH_LEN];
+    snprintf(modules, sizeof(modules), "%s/lib/modules", rootfs_dir);
+    DIR *d = opendir(modules);
+    if (!d) return;
 
     char new_initramfs[FLUX_MAX_PATH_LEN];
     snprintf(new_initramfs, sizeof(new_initramfs), "%s/initramfs.cpio.gz", scratch);
 
-    if (atomic_replace(new_initramfs, initrd_path) == FLUX_ERR_NONE) {
-        flux_step("staged %s (applies on next boot)", initrd_path);
-        *boot_pending = 1;
-    } else {
-        flux_warn("failed to stage new initramfs at %s", initrd_path);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char vmlinuz[FLUX_MAX_PATH_LEN], initrd_path[FLUX_MAX_PATH_LEN];
+        snprintf(vmlinuz, sizeof(vmlinuz), "/boot/vmlinuz-%.200s", e->d_name);
+        snprintf(initrd_path, sizeof(initrd_path), "/boot/initrd.img-%.200s", e->d_name);
+        struct stat st;
+        if (stat(vmlinuz, &st) != 0) {
+            flux_step("kernel %s is not installed, its initramfs comes with 'flux sys upgrade kernel'", e->d_name);
+            continue;
+        }
+        if (atomic_replace(new_initramfs, initrd_path) == FLUX_ERR_NONE) {
+            flux_step("staged %s (applies on next boot)", initrd_path);
+            *boot_pending = 1;
+        } else {
+            flux_warn("failed to stage new initramfs at %s", initrd_path);
+        }
     }
+    closedir(d);
 }
 
 int flux_base_update(int argc, char **argv, const char *usage) {
@@ -289,7 +301,7 @@ int flux_base_update(int argc, char **argv, const char *usage) {
 
     int boot_pending = 0;
     apply_manifest(rootfs_dir, &boot_pending);
-    apply_initramfs(scratch, &boot_pending);
+    apply_initramfs(scratch, rootfs_dir, &boot_pending);
 
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
     system(cmd);
