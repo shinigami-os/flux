@@ -88,6 +88,8 @@ int main(int argc, char **argv) {
                 flux_err("'flux %s' changes the system and needs root - run: sudo flux %s", command, command);
                 return FLUX_ERR_PERMISSION;
             }
+            if (geteuid() == 0)
+                atexit(flux_run_triggers);
             return commands[i].handler(argc - 2, argv + 2, commands[i].usage);
         }
     }

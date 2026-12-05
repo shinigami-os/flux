@@ -16,6 +16,7 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
 int flux_db_is_installed(const char *name);
 int flux_db_register_base(const char *name, const char *version);
 int flux_db_remove(const char *name);
+void flux_run_triggers(void);
 int flux_db_read_info(const char *name, flux_pkg_info_t *info);
 int flux_db_set_auto_installed(const char *name, int auto_installed);
 int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count);

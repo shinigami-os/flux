@@ -247,6 +247,46 @@ int flux_diff_modified_files(flux_modified_file_t *out, int max, int *count) {
     return FLUX_ERR_NONE;
 }
 
+// Alpine rebuilds these indexes from its packages' triggers, which only fire for the package that carries them,
+// at its own install: without this, files added by any later package are never indexed. `cache` also rebuilds an
+// index that was never made, on a system installed before this existed
+static struct {
+    const char *prefix;
+    const char *cache;
+    const char *cmd;
+    int dirty;
+} g_triggers[] = {
+    {"/usr/share/glib-2.0/schemas/", "/usr/share/glib-2.0/schemas/gschemas.compiled",
+     "glib-compile-schemas /usr/share/glib-2.0/schemas", 0},
+    {"/usr/lib/gio/modules/", "/usr/lib/gio/modules/giomodule.cache", "gio-querymodules /usr/lib/gio/modules", 0},
+    {"/usr/share/mime/packages/", "/usr/share/mime/mime.cache", "update-mime-database /usr/share/mime", 0},
+    {"/usr/share/applications/", "/usr/share/applications/mimeinfo.cache",
+     "update-desktop-database -q /usr/share/applications", 0},
+    {"/usr/share/icons/", "/usr/share/icons/hicolor/icon-theme.cache",
+     "command -v gtk-update-icon-cache && for d in /usr/share/icons/*/; do "
+     "[ ! -f \"$d/index.theme\" ] || gtk-update-icon-cache -q -t -f \"$d\"; done", 0},
+    {"/usr/share/fonts/", NULL, "fc-cache -f", 0},
+};
+
+#define TRIGGER_COUNT (sizeof(g_triggers) / sizeof(g_triggers[0]))
+
+static void note_changed_path(const char *path) {
+    for (size_t i = 0; i < TRIGGER_COUNT; i++)
+        if (strncmp(path, g_triggers[i].prefix, strlen(g_triggers[i].prefix)) == 0) g_triggers[i].dirty = 1;
+}
+
+void flux_run_triggers(void) {
+    for (size_t i = 0; i < TRIGGER_COUNT; i++) {
+        struct stat st;
+        int missing = g_triggers[i].cache && stat(g_triggers[i].prefix, &st) == 0 && stat(g_triggers[i].cache, &st) != 0;
+        if (!g_triggers[i].dirty && !missing) continue;
+        char cmd[512];
+        // the tool may simply not be installed: nothing then reads the index either
+        snprintf(cmd, sizeof(cmd), "{ %s; } >/dev/null 2>&1", g_triggers[i].cmd);
+        system(cmd);
+    }
+}
+
 int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_count) {
     char dir[FLUX_MAX_PATH_LEN];
     snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", info->name);
@@ -275,8 +315,10 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
     snprintf(files_path, sizeof(files_path), "%s/files", dir);
     f = fopen(files_path, "w");
     if (!f) return FLUX_ERR_GENERAL;
-    for (int i = 0; i < file_count; i++)
+    for (int i = 0; i < file_count; i++) {
         fprintf(f, "%s\n", files[i]);
+        note_changed_path(files[i]);
+    }
     fclose(f);
 
     // one sha256 per line, same order as files above - read from the real path, which by now
@@ -297,11 +339,12 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
     return FLUX_ERR_NONE;
 }
 
+// the info file, not the directory: older removals left the directory behind
 int flux_db_is_installed(const char *name) {
-    char dir[FLUX_MAX_PATH_LEN];
-    snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", name);
+    char path[FLUX_MAX_PATH_LEN];
+    snprintf(path, sizeof(path), "/var/lib/flux/installed/%s/info", name);
     struct stat st;
-    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    return stat(path, &st) == 0;
 }
 
 // true if another still-installed package (not `name`) also lists `path` as one of its own files -
@@ -345,13 +388,20 @@ int flux_db_remove(const char *name) {
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             strip_newline(line);
-            if (strlen(line) > 0 && !file_owned_by_another_package(line, name)) remove(line);
+            if (strlen(line) > 0 && !file_owned_by_another_package(line, name)) {
+                remove(line);
+                note_changed_path(line);
+            }
         }
         fclose(f);
     }
 
+    char sums_path[FLUX_MAX_PATH_LEN + 16];
+    snprintf(sums_path, sizeof(sums_path), "%s/checksums", dir);
+
     remove(info_path);
     remove(files_path);
+    remove(sums_path);
     rmdir(dir);
     return FLUX_ERR_NONE;
 }
@@ -684,6 +734,7 @@ int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count)
     struct dirent *e;
     while ((e = readdir(d)) != NULL && *count < max) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (!flux_db_is_installed(e->d_name)) continue;
         strncpy(names[*count], e->d_name, FLUX_MAX_NAME_LEN - 1);
         (*count)++;
     }
