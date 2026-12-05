@@ -631,6 +631,13 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
                 free(file_ptrs);
                 return FLUX_ERR_BUILD;
             }
+            // again: the files extracted before the script made its user or group are owned by root instead
+            if (alpine_apk_extract(data_path, destdir) != FLUX_ERR_NONE) {
+                flux_err("failed to extract %s", found.name);
+                free(installed_files);
+                free(file_ptrs);
+                return FLUX_ERR_GENERAL;
+            }
         }
     }
 
