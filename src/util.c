@@ -97,9 +97,23 @@ static void sha256_of_file(const char *path, char *out, size_t outlen) {
     flux_sha256_file(path, out, outlen);
 }
 
+// the files the last flux_protect_conffiles kept: flux_db_register records the shipped copy's
+// hash for them (the .apk-new), not the admin's, or the next upgrade would take the kept edit for
+// an untouched file and overwrite it without a word
+#define FLUX_MAX_KEPT_CONFFILES 64
+static char g_kept_conffiles[FLUX_MAX_KEPT_CONFFILES][FLUX_MAX_PATH_LEN];
+static int g_kept_conffile_count = 0;
+
+static int is_kept_conffile(const char *path) {
+    for (int i = 0; i < g_kept_conffile_count; i++)
+        if (strcmp(g_kept_conffiles[i], path) == 0) return 1;
+    return 0;
+}
+
 int flux_protect_conffiles(const char *pkg, const char *destdir, const char **paths, int path_count,
                             char protected_out[][FLUX_MAX_PATH_LEN], int max_protected, int *protected_count) {
     *protected_count = 0;
+    g_kept_conffile_count = 0;
     if (!flux_db_is_installed(pkg)) return FLUX_ERR_NONE; // fresh install: nothing was ever shipped to protect
 
     char old_files_path[FLUX_MAX_PATH_LEN + 8], old_sums_path[FLUX_MAX_PATH_LEN + 16];
@@ -141,6 +155,8 @@ int flux_protect_conffiles(const char *pkg, const char *destdir, const char **pa
         if (rename(staged_path, new_path) == 0 && *protected_count < max_protected) {
             strncpy(protected_out[*protected_count], fline, FLUX_MAX_PATH_LEN - 1);
             (*protected_count)++;
+            if (g_kept_conffile_count < FLUX_MAX_KEPT_CONFFILES)
+                strncpy(g_kept_conffiles[g_kept_conffile_count++], fline, FLUX_MAX_PATH_LEN - 1);
         }
     }
     fclose(ff);
@@ -324,17 +340,25 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
     // one sha256 per line, same order as files above - read from the real path, which by now
     // (every caller registers after its own copy-to-root) holds exactly what got installed.
     // compared against on the next upgrade to tell a local edit apart from an untouched file -
-    // see flux_protect_conffiles
+    // see flux_protect_conffiles. A conffile that was kept holds the admin's edit, so what this
+    // version shipped is its .apk-new
     char sums_path[FLUX_MAX_PATH_LEN + 16];
     snprintf(sums_path, sizeof(sums_path), "%s/checksums", dir);
     f = fopen(sums_path, "w");
     if (!f) return FLUX_ERR_GENERAL;
     for (int i = 0; i < file_count; i++) {
         char hash[72];
-        sha256_of_file(files[i], hash, sizeof(hash));
+        if (is_kept_conffile(files[i])) {
+            char shipped[FLUX_MAX_PATH_LEN + 16];
+            snprintf(shipped, sizeof(shipped), "%s.apk-new", files[i]);
+            sha256_of_file(shipped, hash, sizeof(hash));
+        } else {
+            sha256_of_file(files[i], hash, sizeof(hash));
+        }
         fprintf(f, "%s\n", hash);
     }
     fclose(f);
+    g_kept_conffile_count = 0;
 
     return FLUX_ERR_NONE;
 }
