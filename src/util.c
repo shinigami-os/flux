@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
+#include <elf.h>
+#include <limits.h>
 #include <stdarg.h>
 
 void flux_usage_error(const char *usage){
@@ -321,6 +323,251 @@ static int write_info(const flux_pkg_info_t *info) {
     return FLUX_ERR_NONE;
 }
 
+// --- files a new version no longer ships -------------------------------------------------------------------------
+// Qt's libraries and private headers are named after each version, so every upgrade left the old ones behind, and a build
+// tree could still link them. A library only goes while its soname is still provided: what was built against a soname the
+// new version dropped (a compositor built from source, say) keeps starting.
+
+typedef struct {
+    char path[FLUX_MAX_PATH_LEN];
+    dev_t dev;
+    ino_t ino;
+    int keep;
+} stale_t;
+
+typedef struct {
+    stale_t *items;
+    int count, cap;
+} stale_list_t;
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void dir_name(const char *path, char *out, size_t outlen) {
+    snprintf(out, outlen, "%.*s", (int)(base_name(path) - path - 1), path);
+}
+
+// "libfoo.so" or "libfoo.so.6.2": a shared library, by its name
+static int is_library_name(const char *name) {
+    for (const char *so = strstr(name, ".so"); so; so = strstr(so + 1, ".so"))
+        if (so[3] == '\0' || so[3] == '.') return 1;
+    return 0;
+}
+
+// the DT_SONAME of a 64-bit ELF shared object, "" for anything else
+static void elf_soname(const char *path, char *out, size_t outlen) {
+    out[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+
+    Elf64_Ehdr eh;
+    Elf64_Shdr dyn, str;
+    if (fread(&eh, sizeof(eh), 1, f) != 1 || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64) {
+        fclose(f);
+        return;
+    }
+    for (int i = 0; i < eh.e_shnum; i++) {
+        if (fseek(f, (long)(eh.e_shoff + (Elf64_Off)i * eh.e_shentsize), SEEK_SET) != 0 || fread(&dyn, sizeof(dyn), 1, f) != 1) break;
+        if (dyn.sh_type != SHT_DYNAMIC) continue;
+        if (fseek(f, (long)(eh.e_shoff + (Elf64_Off)dyn.sh_link * eh.e_shentsize), SEEK_SET) != 0 || fread(&str, sizeof(str), 1, f) != 1) break;
+        for (Elf64_Xword n = 0; n < dyn.sh_size / sizeof(Elf64_Dyn); n++) {
+            Elf64_Dyn d;
+            if (fseek(f, (long)(dyn.sh_offset + n * sizeof(d)), SEEK_SET) != 0 || fread(&d, sizeof(d), 1, f) != 1 || d.d_tag == DT_NULL) break;
+            if (d.d_tag != DT_SONAME) continue;
+            if (fseek(f, (long)(str.sh_offset + d.d_un.d_val), SEEK_SET) != 0 || !fgets(out, (int)outlen, f)) out[0] = '\0';
+            break;
+        }
+        break;
+    }
+    fclose(f);
+}
+
+static int compare_paths(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int ships(const char **sorted, int count, const char *path) {
+    return bsearch(&path, sorted, count, sizeof(*sorted), compare_paths) != NULL;
+}
+
+static int compare_stale(const void *a, const void *b) {
+    return strcmp(base_name(((const stale_t *)a)->path), base_name(((const stale_t *)b)->path));
+}
+
+static void add_stale(stale_list_t *list, const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))) return;
+    if (list->count == list->cap) {
+        int cap = list->cap ? list->cap * 2 : 64;
+        stale_t *grown = realloc(list->items, (size_t)cap * sizeof(*grown));
+        if (!grown) return;
+        list->items = grown;
+        list->cap = cap;
+    }
+    stale_t *s = &list->items[list->count++];
+    snprintf(s->path, sizeof(s->path), "%s", path);
+    s->dev = st.st_dev;
+    s->ino = st.st_ino;
+    s->keep = 0;
+}
+
+// older copies of the new libraries that no record lists any more: same folder, same soname, version in the name
+static void add_orphan_libraries(stale_list_t *list, const char **sorted, int count) {
+    for (int i = 0; i < count; i++) {
+        struct stat st;
+        char soname[256], dir[FLUX_MAX_PATH_LEN], prefix[260];
+        if (!is_library_name(base_name(sorted[i])) || lstat(sorted[i], &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        elf_soname(sorted[i], soname, sizeof(soname));
+        if (soname[0] == '\0') continue;
+        dir_name(sorted[i], dir, sizeof(dir));
+        snprintf(prefix, sizeof(prefix), "%s.", soname);
+
+        DIR *d = opendir(dir);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (strncmp(e->d_name, prefix, strlen(prefix)) != 0) continue;
+            char path[FLUX_MAX_PATH_LEN * 2], other[256];
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            if (strlen(path) >= FLUX_MAX_PATH_LEN || ships(sorted, count, path)) continue;
+            elf_soname(path, other, sizeof(other));
+            if (strcmp(other, soname) == 0) add_stale(list, path);
+        }
+        closedir(d);
+    }
+}
+
+// whether this candidate must stay whatever the package records say
+static int must_keep(const stale_t *s, const char **sorted, int count) {
+    if (strncmp(s->path, "/usr/", 5) != 0 && strncmp(s->path, "/lib/", 5) != 0 &&
+        strncmp(s->path, "/bin/", 5) != 0 && strncmp(s->path, "/sbin/", 6) != 0) return 1;
+    if (strncmp(s->path, "/usr/local/", 11) == 0) return 1;
+
+    // never through a symlinked folder: it may lead anywhere, a developer's checkout included
+    char dir[FLUX_MAX_PATH_LEN], real[PATH_MAX];
+    dir_name(s->path, dir, sizeof(dir));
+    if (!realpath(dir, real) || strcmp(real, dir) != 0) return 1;
+
+    // library symlinks are only dropped once they point nowhere, after the rest
+    struct stat st;
+    if (!is_library_name(base_name(s->path)) || lstat(s->path, &st) != 0 || S_ISLNK(st.st_mode)) return 0;
+
+    char soname[256], provided[FLUX_MAX_PATH_LEN * 2];
+    elf_soname(s->path, soname, sizeof(soname));
+    if (soname[0] == '\0') return 1;
+    snprintf(provided, sizeof(provided), "%s/%s", dir, soname);
+    if (!ships(sorted, count, provided)) return 1;
+    return realpath(provided, real) != NULL && strcmp(real, s->path) == 0;
+}
+
+static void keep_owned_by_others(stale_list_t *list, const char *pkg) {
+    DIR *d = opendir("/var/lib/flux/installed");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || strcmp(e->d_name, pkg) == 0) continue;
+        char files_path[FLUX_MAX_PATH_LEN + 8], line[FLUX_MAX_PATH_LEN];
+        snprintf(files_path, sizeof(files_path), "/var/lib/flux/installed/%.200s/files", e->d_name);
+        FILE *f = fopen(files_path, "r");
+        if (!f) continue;
+        while (fgets(line, sizeof(line), f)) {
+            strip_newline(line);
+            stale_t key;
+            snprintf(key.path, sizeof(key.path), "%s", line);
+            stale_t *hit = bsearch(&key, list->items, list->count, sizeof(key), compare_stale);
+            if (!hit) continue;
+            // every candidate of that name: the same file may be recorded under another folder's path
+            while (hit > list->items && compare_stale(hit - 1, &key) == 0) hit--;
+            struct stat st;
+            int exists = (lstat(line, &st) == 0);
+            for (; hit < list->items + list->count && compare_stale(hit, &key) == 0; hit++)
+                if (strcmp(hit->path, line) == 0 || (exists && st.st_dev == hit->dev && st.st_ino == hit->ino)) hit->keep = 1;
+        }
+        fclose(f);
+    }
+    closedir(d);
+}
+
+static void remove_empty_parents(const char *path) {
+    char dir[FLUX_MAX_PATH_LEN];
+    dir_name(path, dir, sizeof(dir));
+    // never the top two levels (/usr/lib, /usr/share)
+    while (strchr(dir + 1, '/') && strchr(strchr(dir + 1, '/') + 1, '/') && rmdir(dir) == 0) {
+        char up[FLUX_MAX_PATH_LEN];
+        dir_name(dir, up, sizeof(up));
+        snprintf(dir, sizeof(dir), "%s", up);
+    }
+}
+
+static int remove_stale(stale_t *s) {
+    if (s->keep || unlink(s->path) != 0) return 0;
+    note_changed_path(s->path);
+    remove_empty_parents(s->path);
+    return 1;
+}
+
+// run between the copy of a new version and its record: `files` is what it ships, the old record is still on disk
+static void remove_stale_files(const char *pkg, const char **files, int file_count) {
+    char old_path[FLUX_MAX_PATH_LEN + 8];
+    snprintf(old_path, sizeof(old_path), "/var/lib/flux/installed/%s/files", pkg);
+    FILE *old = fopen(old_path, "r");
+    if (!old) return; // a first install
+
+    const char **sorted = malloc((size_t)file_count * sizeof(*sorted));
+    ino_t *inodes = malloc((size_t)file_count * sizeof(*inodes));
+    dev_t *devices = malloc((size_t)file_count * sizeof(*devices));
+    stale_list_t list = {0};
+    if (sorted && inodes && devices) {
+        memcpy(sorted, files, (size_t)file_count * sizeof(*sorted));
+        qsort(sorted, file_count, sizeof(*sorted), compare_paths);
+
+        char line[FLUX_MAX_PATH_LEN];
+        while (fgets(line, sizeof(line), old)) {
+            strip_newline(line);
+            if (line[0] == '/' && !ships(sorted, file_count, line)) add_stale(&list, line);
+        }
+        add_orphan_libraries(&list, sorted, file_count);
+
+        for (int i = 0; i < file_count; i++) {
+            struct stat st;
+            int ok = (lstat(sorted[i], &st) == 0);
+            inodes[i] = ok ? st.st_ino : 0;
+            devices[i] = ok ? st.st_dev : 0;
+        }
+        for (int i = 0; i < list.count; i++) {
+            stale_t *s = &list.items[i];
+            for (int j = 0; j < file_count && !s->keep; j++)
+                if (s->ino == inodes[j] && s->dev == devices[j]) s->keep = 1; // a new file under another path
+            if (!s->keep) s->keep = must_keep(s, sorted, file_count);
+        }
+        if (list.count > 0) {
+            qsort(list.items, list.count, sizeof(*list.items), compare_stale);
+            keep_owned_by_others(&list, pkg);
+        }
+
+        int removed = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < list.count; i++) {
+                stale_t *s = &list.items[i];
+                struct stat st, target;
+                if (lstat(s->path, &st) != 0) continue;
+                int library_link = S_ISLNK(st.st_mode) && is_library_name(base_name(s->path));
+                if (library_link != pass) continue;
+                if (library_link && stat(s->path, &target) == 0) continue;
+                removed += remove_stale(s);
+            }
+        }
+        if (removed > 0) flux_step("removed %d file(s) the new version no longer ships", removed);
+    }
+    free(list.items);
+    free(sorted);
+    free(inodes);
+    free(devices);
+    fclose(old);
+}
+
 int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_count) {
     char dir[FLUX_MAX_PATH_LEN];
     snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", info->name);
@@ -333,6 +580,9 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
     }
 
     if (write_info(info) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+
+    // (a truncated list would make files still shipped look gone)
+    if (files && file_count > 0 && file_count < FLUX_MAX_INSTALLED_FILES) remove_stale_files(info->name, files, file_count);
 
     char files_path[FLUX_MAX_PATH_LEN + 8];
     snprintf(files_path, sizeof(files_path), "%s/files", dir);

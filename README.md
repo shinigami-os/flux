@@ -215,6 +215,8 @@ Cutting a release is just `git tag <version> && git push --tags` on the `flux` r
 
 `flux check` only reports (`--files` adds the locally modified files); `flux upgrade` installs exactly what it reported (`flux install -y`, one batch) - kotodama or Alpine alike - upgrading them to the version just synced.
 
+An upgrade removes what the new version no longer ships, and older copies of its libraries left behind by earlier upgrades. A file another package records stays, nothing is followed through a symlinked folder, and a library stays unless the new version provides its soname: what was built from source against a dropped soname keeps starting.
+
 Neither touches flatpak - `flux install --flatpak <pkg>` is the only flatpak-aware path, and updating an installed flatpak app is left to `flatpak update` directly.
 
 ## kira-base updates (`flux sys upgrade base`)
