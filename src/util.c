@@ -303,6 +303,24 @@ void flux_run_triggers(void) {
     }
 }
 
+static int write_info(const flux_pkg_info_t *info) {
+    char path[FLUX_MAX_PATH_LEN + 8];
+    snprintf(path, sizeof(path), "/var/lib/flux/installed/%s/info", info->name);
+    FILE *f = fopen(path, "w");
+    if (!f) return FLUX_ERR_GENERAL;
+    fprintf(f, "name = %s\n", info->name);
+    fprintf(f, "version = %s\n", info->version);
+    fprintf(f, "install_date = %s\n", info->install_date);
+    fprintf(f, "auto_installed = %d\n", info->auto_installed);
+    fprintf(f, "source = %s\n", info->source);
+    if (info->git_commit[0] != '\0')
+        fprintf(f, "git_commit = %s\n", info->git_commit);
+    if (info->built_with[0] != '\0')
+        fprintf(f, "built_with = %s\n", info->built_with);
+    fclose(f);
+    return FLUX_ERR_NONE;
+}
+
 int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_count) {
     char dir[FLUX_MAX_PATH_LEN];
     snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", info->name);
@@ -314,22 +332,11 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
         return FLUX_ERR_GENERAL;
     }
 
-    char info_path[FLUX_MAX_PATH_LEN + 8];
-    snprintf(info_path, sizeof(info_path), "%s/info", dir);
-    FILE *f = fopen(info_path, "w");
-    if (!f) return FLUX_ERR_GENERAL;
-    fprintf(f, "name = %s\n", info->name);
-    fprintf(f, "version = %s\n", info->version);
-    fprintf(f, "install_date = %s\n", info->install_date);
-    fprintf(f, "auto_installed = %d\n", info->auto_installed);
-    fprintf(f, "source = %s\n", info->source);
-    if (info->git_commit[0] != '\0')
-        fprintf(f, "git_commit = %s\n", info->git_commit);
-    fclose(f);
+    if (write_info(info) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
 
     char files_path[FLUX_MAX_PATH_LEN + 8];
     snprintf(files_path, sizeof(files_path), "%s/files", dir);
-    f = fopen(files_path, "w");
+    FILE *f = fopen(files_path, "w");
     if (!f) return FLUX_ERR_GENERAL;
     for (int i = 0; i < file_count; i++) {
         fprintf(f, "%s\n", files[i]);
@@ -491,7 +498,7 @@ int flux_extract_source(const char *fetched_path, const char *dest) {
 
 int flux_cache_key(const char *name, const char *version, const char *cflags, const char *target, char *out, size_t outlen) {
     // hash cflags alone for native builds to preserve existing cache keys; append |target only for cross builds
-    char input[FLUX_MAX_CFLAGS_LEN + 64];
+    char input[FLUX_MAX_CFLAGS_LEN + FLUX_MAX_STAMP_LEN + 64];
     if (target && target[0] != '\0')
         snprintf(input, sizeof(input), "%s|%s", cflags, target);
     else
@@ -630,7 +637,7 @@ int flux_db_read_info(const char *name, flux_pkg_info_t *info) {
     if (!f) return FLUX_ERR_NOT_FOUND;
 
     memset(info, 0, sizeof(*info));
-    char line[256];
+    char line[FLUX_MAX_STAMP_LEN + 32];
     while (fgets(line, sizeof(line), f)) {
         strip_newline(line);
         char *eq = strchr(line, '=');
@@ -641,6 +648,7 @@ int flux_db_read_info(const char *name, flux_pkg_info_t *info) {
         trim_right(key);
         val = trim_left(val);
 
+        if (strcmp(key, "built_with") == 0) strncpy(info->built_with, val, sizeof(info->built_with) - 1);
         if (strcmp(key, "name") == 0) strncpy(info->name, val, FLUX_MAX_NAME_LEN - 1);
         if (strcmp(key, "version") == 0) strncpy(info->version, val, FLUX_MAX_VERSION_LEN - 1);
         if (strcmp(key, "install_date") == 0) strncpy(info->install_date, val, sizeof(info->install_date) - 1);
@@ -658,18 +666,7 @@ int flux_db_set_auto_installed(const char *name, int auto_installed) {
     if (flux_db_read_info(name, &info) != FLUX_ERR_NONE) return FLUX_ERR_NOT_FOUND;
     if (info.auto_installed == auto_installed) return FLUX_ERR_NONE;
     info.auto_installed = auto_installed;
-
-    char path[FLUX_MAX_PATH_LEN + 8];
-    snprintf(path, sizeof(path), "/var/lib/flux/installed/%s/info", name);
-    FILE *f = fopen(path, "w");
-    if (!f) return FLUX_ERR_GENERAL;
-    fprintf(f, "name = %s\n", info.name);
-    fprintf(f, "version = %s\n", info.version);
-    fprintf(f, "install_date = %s\n", info.install_date);
-    fprintf(f, "auto_installed = %d\n", info.auto_installed);
-    fprintf(f, "source = %s\n", info.source);
-    fclose(f);
-    return FLUX_ERR_NONE;
+    return write_info(&info);
 }
 
 // the base ships some tools itself (curl, xz, tar, the init, ...): they are recorded as source "base" so flux counts

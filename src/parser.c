@@ -12,6 +12,7 @@ int parse_kotodama(flux_recipe_t *recipe, const char *path) {
     koto_state_t state = KOTO_NONE;
     int bdep_i = 0;
     int rdep_i = 0;
+    int rebuild_i = 0;
 
     while (fgets(line, sizeof(line), f)) {
         strip_newline(line);
@@ -90,6 +91,18 @@ int parse_kotodama(flux_recipe_t *recipe, const char *path) {
             if (strcmp(key, "ldflags") == 0) strncpy(recipe->ldflags, val, FLUX_MAX_LDFLAGS_LEN - 1);
         }
         if (state == KOTO_DEPS) {
+            if (strcmp(key, "rebuild_on") == 0) {
+                char tmp[2048];
+                strncpy(tmp, val, sizeof(tmp) - 1);
+                tmp[sizeof(tmp) - 1] = '\0';
+                char *tok = strtok(tmp, " ");
+                while (tok && rebuild_i < FLUX_MAX_REBUILD_ON) {
+                    strncpy(recipe->rebuild_on[rebuild_i++], tok, FLUX_MAX_NAME_LEN - 1);
+                    tok = strtok(NULL, " ");
+                }
+                if (tok)
+                    flux_warn("'%s' has more than %d rebuild_on packages, '%s' and later were dropped", recipe->name, FLUX_MAX_REBUILD_ON, tok);
+            }
             if (strcmp(key, "build") == 0) {
                 char tmp[2048];
                 strncpy(tmp, val, sizeof(tmp) - 1);

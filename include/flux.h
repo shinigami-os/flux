@@ -26,6 +26,8 @@
 #define FLUX_MAX_DEPS        64
 #define FLUX_MAX_RDEPS       128
 #define FLUX_MAX_NAME_LEN    64
+#define FLUX_MAX_REBUILD_ON  8
+#define FLUX_MAX_STAMP_LEN   512
 #define FLUX_MAX_HOOK_LEN    4096
 #define FLUX_MAX_VERSION_LEN 32
 #define FLUX_MAX_DESC_LEN    256
@@ -89,6 +91,8 @@ typedef struct {
     char ldflags[FLUX_MAX_LDFLAGS_LEN];
     char rdeps[FLUX_MAX_RDEPS][FLUX_MAX_NAME_LEN];
     char deps[FLUX_MAX_DEPS][FLUX_MAX_NAME_LEN];
+    // packages whose version this one is compiled against: a different version means a rebuild
+    char rebuild_on[FLUX_MAX_REBUILD_ON][FLUX_MAX_NAME_LEN];
     char hook_pre_build[FLUX_MAX_HOOK_LEN];
     char hook_build[FLUX_MAX_HOOK_LEN];
     char hook_post_build[FLUX_MAX_HOOK_LEN];
@@ -107,6 +111,8 @@ typedef struct {
     // the actual commit a floating git+URL#branch source (no sha256 pin) resolved to at
     // install time - empty for everything else, including a pinned git+ source
     char git_commit[64];
+    // "name=version ..." of the recipe's rebuild_on at build time
+    char built_with[FLUX_MAX_STAMP_LEN];
 } flux_pkg_info_t;
 
 typedef struct {

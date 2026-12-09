@@ -20,6 +20,75 @@ static int get_git_head(const char *repo_path, char *out, size_t outlen) {
     return strlen(out) > 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
+void flux_rebuild_stamp(const flux_recipe_t *recipe, const alpine_repos_t *repos, char *out, size_t outlen) {
+    out[0] = '\0';
+    for (int i = 0; i < FLUX_MAX_REBUILD_ON && recipe->rebuild_on[i][0] != '\0'; i++) {
+        const char *name = recipe->rebuild_on[i];
+        flux_pkg_info_t info;
+        int installed = (flux_db_read_info(name, &info) == FLUX_ERR_NONE);
+        const alpine_pkg_t *p = NULL;
+        if (repos && (!installed || strcmp(info.source, "alpine") == 0))
+            p = alpine_repos_find_by_name(repos, name, NULL);
+
+        size_t used = strlen(out);
+        snprintf(out + used, outlen - used, "%s%s=%s", used ? " " : "", name,
+                 p ? p->version : installed ? info.version : "");
+    }
+}
+
+int flux_recipe_cache_key(const flux_recipe_t *recipe, const alpine_repos_t *repos, const char *target, char *out, size_t outlen) {
+    char stamp[FLUX_MAX_STAMP_LEN];
+    flux_rebuild_stamp(recipe, repos, stamp, sizeof(stamp));
+    char flags[FLUX_MAX_CFLAGS_LEN + FLUX_MAX_STAMP_LEN + 2];
+    snprintf(flags, sizeof(flags), "%s%s%s", recipe->cflags, stamp[0] ? "|" : "", stamp);
+    return flux_cache_key(recipe->name, recipe->version, flags, target, out, outlen);
+}
+
+// a package whose rebuild_on moved (Qt, say) is rebuilt even though its recipe did not change
+static void collect_rebuilds(const flux_config_t *config, const alpine_repos_t *repos,
+                             char outdated[][FLUX_MAX_NAME_LEN], int max, int *count) {
+    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    int n = 0;
+    if (flux_db_list_installed(names, FLUX_MAX_INSTALL_QUEUE, &n) != FLUX_ERR_NONE) return;
+
+    flux_table_row_t rows[FLUX_MAX_INSTALL_QUEUE];
+    int rows_count = 0;
+
+    for (int i = 0; i < n && *count < max; i++) {
+        flux_pkg_info_t info;
+        if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
+        if (strcmp(info.source, "kotodama") != 0) continue;
+
+        char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
+        snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, names[i]);
+        flux_recipe_t recipe;
+        memset(&recipe, 0, sizeof(recipe));
+        if (parse_kotodama(&recipe, koto_path) != FLUX_ERR_NONE) continue;
+
+        char stamp[FLUX_MAX_STAMP_LEN];
+        flux_rebuild_stamp(&recipe, repos, stamp, sizeof(stamp));
+        if (stamp[0] == '\0' || strcmp(stamp, info.built_with) == 0) continue;
+
+        int already_listed = 0;
+        for (int j = 0; j < *count; j++)
+            if (strcmp(outdated[j], names[i]) == 0) { already_listed = 1; break; }
+        if (already_listed) continue;
+
+        strncpy(rows[rows_count].col1, names[i], FLUX_MAX_NAME_LEN - 1);
+        snprintf(rows[rows_count].col2, sizeof(rows[rows_count].col2), "for %.96s", stamp);
+        rows_count++;
+        strncpy(outdated[*count], names[i], FLUX_MAX_NAME_LEN - 1);
+        (*count)++;
+    }
+
+    if (rows_count > 0) {
+        char title[64];
+        snprintf(title, sizeof(title), "%d rebuild%s needed", rows_count, rows_count == 1 ? "" : "s");
+        printf("\n");
+        flux_print_table(title, rows, rows_count);
+    }
+}
+
 // compares each installed kotodama package's recorded version against its recipe - looking at the installed set rather than at what the last sync changed means an update is still reported when the recipe repo was already pulled by an earlier run
 static int collect_kotodama_updates(const flux_config_t *config, char outdated[][FLUX_MAX_NAME_LEN], int max, int *count) {
     char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
@@ -222,6 +291,7 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
 
     flux_step("checking rolling git sources...");
     collect_floating_git_updates(config, outdated, max, count);
+    collect_rebuilds(config, have_alpine_repos ? &alpine_repos : NULL, outdated, max, count);
 
     if (have_alpine_repos) alpine_repos_free(&alpine_repos);
     return FLUX_ERR_NONE;

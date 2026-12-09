@@ -65,7 +65,7 @@ int flux_build(int argc, char **argv, const char *usage) {
         // -dumpmachine's output depends on the exact gcc version/build and on whether gcc even
         // happens to be installed yet at this point, so it silently drifts the key between machines
         const char *cross_target = cross ? "x86_64-linux-musl" : NULL;
-        if (flux_cache_key(recipe.name, recipe.version, recipe.cflags, cross_target, cache_key, sizeof(cache_key)) != FLUX_ERR_NONE) {
+        if (flux_recipe_cache_key(&recipe, NULL, cross_target, cache_key, sizeof(cache_key)) != FLUX_ERR_NONE) {
             flux_err("failed to compute cache key");
             return FLUX_ERR_GENERAL;
         }

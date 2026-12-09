@@ -121,6 +121,11 @@ int flux_sync_recipe_repo(flux_config_t *config, char *old_head_out, size_t old_
 // outdated with every installed package that has a newer kotodama version, a newer Alpine
 // version, or (for a floating git+ source) a newer upstream commit - printing a table per
 // category along the way, same output either command already showed under the old 'flux update'
+// "name=version ..." of the recipe's rebuild_on, empty without one. With `repos`, the version each package will have once
+// this run has upgraded it; without, the installed one
+void flux_rebuild_stamp(const flux_recipe_t *recipe, const alpine_repos_t *repos, char *out, size_t outlen);
+// the binary cache key of a recipe: name, version, cflags and the stamp above
+int flux_recipe_cache_key(const flux_recipe_t *recipe, const alpine_repos_t *repos, const char *target, char *out, size_t outlen);
 int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX_NAME_LEN], int max, int *count);
 
 int flux_colors_enabled(void);

@@ -162,10 +162,14 @@ static int run_hook(const char *hook, const char *build_dir, const char *destdir
 // true if pkg is installed and already at the recipe's current version - the
 // only case a plain (non -f) install should skip; a version mismatch means
 // an update is available and should proceed without needing -f
-static int is_installed_and_current(const char *pkg, const flux_recipe_t *recipe) {
+static int is_installed_and_current(const char *pkg, const flux_recipe_t *recipe, const alpine_repos_t *repos) {
     flux_pkg_info_t info;
     if (flux_db_read_info(pkg, &info) != FLUX_ERR_NONE) return 0;
     if (recipe->version[0] != '\0' && strcmp(info.version, recipe->version) != 0) return 0;
+
+    char stamp[FLUX_MAX_STAMP_LEN];
+    flux_rebuild_stamp(recipe, repos, stamp, sizeof(stamp));
+    if (stamp[0] != '\0' && strcmp(stamp, info.built_with) != 0) return 0;
 
     // a floating source (git+URL#branch with no sha256 pin) never gets a version bump
     // just because upstream moved - it's meant to always track that branch's latest
@@ -363,7 +367,9 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
     int has_source = (strlen(recipe.url) != 0);
 
     // -f only applies to what the user typed: a forced root still walks its deps (picking up ones a newer recipe added), but a dep that's installed and current is always skipped
-    if (has_source && !(g_force && is_requested_root(ctx, pkg)) && is_installed_and_current(pkg, &recipe)) return FLUX_ERR_NONE;
+    const alpine_repos_t *repos = NULL;
+    if (recipe.rebuild_on[0][0] != '\0' && ensure_alpine_repos(ctx) == FLUX_ERR_NONE) repos = &ctx->repos;
+    if (has_source && !(g_force && is_requested_root(ctx, pkg)) && is_installed_and_current(pkg, &recipe, repos)) return FLUX_ERR_NONE;
 
     // decide whether THIS package needs its own build deps pulled in.
     int has_install_hook = (strlen(recipe.hook_install) != 0);
@@ -381,22 +387,22 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
         // flux install is always a native operation (cross builds only happen via the separate
         // `flux build --cross` path) - passing NULL here keeps the key stable across machines and
         // across gcc updates, instead of baking in gcc -dumpmachine's own build-specific triplet
-        if (flux_cache_key(recipe.name, recipe.version, recipe.cflags, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE) {
+        if (flux_recipe_cache_key(&recipe, repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE) {
             needs_build_deps = (flux_cache_lookup(cache_key, cache_path, sizeof(cache_path)) != FLUX_ERR_NONE);
         } else {
             needs_build_deps = 1;
         }
     }
 
-    char (*lists[2])[FLUX_MAX_NAME_LEN] = { recipe.rdeps, NULL };
-    int counts[2] = { FLUX_MAX_RDEPS, 0 };
+    char (*lists[3])[FLUX_MAX_NAME_LEN] = { recipe.rdeps, NULL, recipe.rebuild_on };
+    int counts[3] = { FLUX_MAX_RDEPS, 0, FLUX_MAX_REBUILD_ON };
     if (needs_build_deps) {
         lists[1] = recipe.deps;
         counts[1] = FLUX_MAX_DEPS;
     }
 
     int saved_in_build = ctx->in_build;
-    for (int l = 0; l < 2; l++) {
+    for (int l = 0; l < 3; l++) {
         if (!lists[l]) continue;
         if (l == 1) ctx->in_build = 1;
         for (int i = 0; i < counts[l]; i++) {
@@ -791,7 +797,7 @@ int flux_install(int argc, char **argv, const char *usage) {
     // a plain install (no -f) still proceeds when the recipe version has moved past what's installed - only an
     // installed package already at the current version is skipped; -f still forces a rebuild at the same version too
     if (has_source && flux_db_is_installed(pkg) && !g_force) {
-        if (is_installed_and_current(pkg, &recipe)) {
+        if (is_installed_and_current(pkg, &recipe, NULL)) {
             if (!g_auto_installed) flux_db_set_auto_installed(pkg, 0);
             flux_ok("%s is already installed", pkg);
             return FLUX_ERR_NONE;
@@ -813,7 +819,7 @@ int flux_install(int argc, char **argv, const char *usage) {
         // NULL target: flux install is always native, and gcc -dumpmachine's output here would
         // otherwise depend on whether gcc itself happens to be installed *yet* at this exact point
         // in the sequence - see the matching comment in collect_deps() above
-        if (flux_cache_key(recipe.name, recipe.version, recipe.cflags, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE) {
+        if (flux_recipe_cache_key(&recipe, NULL, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE) {
             if (flux_cache_lookup(cache_key, cache_path, sizeof(cache_path)) == FLUX_ERR_NONE) {
                 flux_step("cache hit: %s", cache_path);
                 if (flux_cache_verify(cache_path, config.flux_pub_path) == FLUX_ERR_NONE) {
@@ -868,6 +874,7 @@ int flux_install(int argc, char **argv, const char *usage) {
         strncpy(info.name,    recipe.name,    FLUX_MAX_NAME_LEN - 1);
         strncpy(info.version, recipe.version, FLUX_MAX_VERSION_LEN - 1);
     strncpy(info.source,  "kotodama",      sizeof(info.source) - 1);
+        flux_rebuild_stamp(&recipe, NULL, info.built_with, sizeof(info.built_with));
         time_t now = time(NULL);
         struct tm *t = localtime(&now);
         strftime(info.install_date, sizeof(info.install_date), "%Y-%m-%d %H:%M:%S", t);
@@ -900,6 +907,7 @@ int flux_install(int argc, char **argv, const char *usage) {
         strncpy(info.name,    recipe.name,    FLUX_MAX_NAME_LEN - 1);
         strncpy(info.version, recipe.version, FLUX_MAX_VERSION_LEN - 1);
     strncpy(info.source,  "kotodama",      sizeof(info.source) - 1);
+        flux_rebuild_stamp(&recipe, NULL, info.built_with, sizeof(info.built_with));
         time_t now_m = time(NULL);
         struct tm *t_m = localtime(&now_m);
         strftime(info.install_date, sizeof(info.install_date), "%Y-%m-%d %H:%M:%S", t_m);
@@ -1060,6 +1068,7 @@ int flux_install(int argc, char **argv, const char *usage) {
     strncpy(info.name,    recipe.name,    FLUX_MAX_NAME_LEN - 1);
     strncpy(info.version, recipe.version, FLUX_MAX_VERSION_LEN - 1);
     strncpy(info.source,  "kotodama",      sizeof(info.source) - 1);
+        flux_rebuild_stamp(&recipe, NULL, info.built_with, sizeof(info.built_with));
     strncpy(info.git_commit, git_resolved_commit, sizeof(info.git_commit) - 1);
     strftime(info.install_date, sizeof(info.install_date), "%Y-%m-%d %H:%M:%S", t);
     info.auto_installed = g_auto_installed;
@@ -1253,7 +1262,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         char cache_key[256];
         char cache_path[FLUX_MAX_PATH_LEN];
         memset(cache_key, 0, sizeof(cache_key));
-        if (flux_cache_key(r.name, r.version, r.cflags, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE &&
+        if (flux_recipe_cache_key(&r, &ctx.repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE &&
             flux_cache_lookup(cache_key, cache_path, sizeof(cache_path)) == FLUX_ERR_NONE) {
             continue; // cached already, nothing to fetch
         }

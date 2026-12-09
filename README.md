@@ -80,6 +80,7 @@ sha256 = 8d99142afd92576f30b0cd7cb42a8dc6809998bc5d607d88761f512e26c7db20
 [deps]
 build = gcc make
 runtime =
+rebuild_on =
 
 [build]
 cflags = -O2 -pipe -march=x86-64-v2
@@ -105,6 +106,10 @@ flux sets `$DESTDIR` before running `%install`. Recipes install into `$DESTDIR`,
 ### Source types
 
 `[source] url` accepts three forms: a direct tarball URL (`sha256` is its real checksum), a bare non-archive file such as a `.ttf` (copied into the build dir under its original name instead of extracted), or `git+<repo>#<ref>` (shallow-cloned; when `<ref>` is a floating branch rather than a tag, `sha256` is repurposed to hold a pinned commit hash instead of a tarball checksum).
+
+### Rebuilding when a dependency moves
+
+`rebuild_on` lists packages this one is compiled against, for the ones that break when their version changes (Qt's private API). flux records their versions at build time; when one differs, `flux check` lists the package, `flux upgrade` rebuilds it, and the binary cache key changes with it. List only packages that are also in `runtime`.
 
 ### Meta-packages
 
