@@ -163,15 +163,16 @@ int alpine_resolve_deps(const alpine_repos_t *repos, const alpine_pkg_t *pkg,
                 const alpine_pkg_t *existing = alpine_repos_find_by_name(repos, names_out[j], NULL);
                 if (existing && alpine_provides_matches(existing->provides_raw, bare)) already_satisfied = 1;
             }
-            // also check every package already committed elsewhere in this install's dependency graph -
-            // a sibling dependency processed before this one can already have claimed the same capability
-            for (int j = 0; j < already_selected_count && !already_satisfied; j++) {
-                const alpine_pkg_t *existing = alpine_repos_find_by_name(repos, already_selected[j], NULL);
-                if (existing && alpine_provides_matches(existing->provides_raw, bare)) already_satisfied = 1;
-            }
             if (already_satisfied) continue;
-
-            provider = alpine_repos_find_provider(repos, bare, NULL);
+            // also check every package already committed elsewhere in this install's dependency graph -
+            // a sibling dependency processed before this one can already have claimed the same capability.
+            // It is still listed for this package: the caller has to learn that it is needed at runtime too,
+            // or a package first met as a build dep (pixman for a recipe's -dev) is removed as build-only
+            for (int j = 0; j < already_selected_count && !provider; j++) {
+                const alpine_pkg_t *existing = alpine_repos_find_by_name(repos, already_selected[j], NULL);
+                if (existing && alpine_provides_matches(existing->provides_raw, bare)) provider = existing;
+            }
+            if (!provider) provider = alpine_repos_find_provider(repos, bare, NULL);
         }
 
         if (!provider) {
