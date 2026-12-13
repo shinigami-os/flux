@@ -379,7 +379,9 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
     // -f only applies to what the user typed: a forced root still walks its deps (picking up ones a newer recipe added), but a dep that's installed and current is always skipped
     const alpine_repos_t *repos = NULL;
     if (recipe.rebuild_on[0][0] != '\0' && ensure_alpine_repos(ctx) == FLUX_ERR_NONE) repos = &ctx->repos;
-    if (!(g_force && is_requested_root(ctx, pkg)) && is_installed_and_current(pkg, &recipe, repos)) {
+    // a package without a source that was typed re-runs its hooks (writing-recipes.md); reached as a dep, it is skipped when current
+    int requested = is_requested_root(ctx, pkg);
+    if ((has_source || !requested) && !(g_force && requested) && is_installed_and_current(pkg, &recipe, repos)) {
         // still walked: a runtime dep that failed in an earlier run (the package itself installed) is otherwise never
         // retried, and "flux install" again answered that everything was installed
         for (int i = 0; i < FLUX_MAX_RDEPS; i++) {
