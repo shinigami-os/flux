@@ -4,9 +4,20 @@
 #include "../include/parser.h"
 #include "../include/util.h"
 
+// false when the line does not fit: a cut hook ran its first lines only, and a build went on without the rest
+static int append_hook_line(char *hook, const char *line) {
+    size_t used = strlen(hook), len = strlen(line);
+    if (used + len + 2 > FLUX_MAX_HOOK_LEN) return 0;
+    memcpy(hook + used, line, len);
+    hook[used + len] = '\n';
+    hook[used + len + 1] = '\0';
+    return 1;
+}
+
 int parse_kotodama(flux_recipe_t *recipe, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return FLUX_ERR_KOTODAMA;
+    int hook_overflow = 0;
 
     char line[2048];
     koto_state_t state = KOTO_NONE;
@@ -37,28 +48,23 @@ int parse_kotodama(flux_recipe_t *recipe, const char *path) {
         if (strcmp(trimmed, "%post-install") == 0) { state = KOTO_HOOK_POST_INSTALL; continue; }
 
         if (state == KOTO_HOOK_PRE_BUILD) {
-            strncat(recipe->hook_pre_build, trimmed, FLUX_MAX_HOOK_LEN - strlen(recipe->hook_pre_build) - 1);
-            strncat(recipe->hook_pre_build, "\n", FLUX_MAX_HOOK_LEN - strlen(recipe->hook_pre_build) - 1);
+            if (!append_hook_line(recipe->hook_pre_build, trimmed)) hook_overflow = 1;
             continue;
         }
         if (state == KOTO_HOOK_BUILD) {
-            strncat(recipe->hook_build, trimmed, FLUX_MAX_HOOK_LEN - strlen(recipe->hook_build) - 1);
-            strncat(recipe->hook_build, "\n", FLUX_MAX_HOOK_LEN - strlen(recipe->hook_build) - 1);
+            if (!append_hook_line(recipe->hook_build, trimmed)) hook_overflow = 1;
             continue;
         }
         if (state == KOTO_HOOK_POST_BUILD) {
-            strncat(recipe->hook_post_build, trimmed, FLUX_MAX_HOOK_LEN - strlen(recipe->hook_post_build) - 1);
-            strncat(recipe->hook_post_build, "\n", FLUX_MAX_HOOK_LEN - strlen(recipe->hook_post_build) - 1);
+            if (!append_hook_line(recipe->hook_post_build, trimmed)) hook_overflow = 1;
             continue;
         }
         if (state == KOTO_HOOK_INSTALL) {
-            strncat(recipe->hook_install, trimmed, FLUX_MAX_HOOK_LEN - strlen(recipe->hook_install) - 1);
-            strncat(recipe->hook_install, "\n", FLUX_MAX_HOOK_LEN - strlen(recipe->hook_install) - 1);
+            if (!append_hook_line(recipe->hook_install, trimmed)) hook_overflow = 1;
             continue;
         }
         if (state == KOTO_HOOK_POST_INSTALL) {
-            strncat(recipe->hook_post_install, trimmed, FLUX_MAX_HOOK_LEN - strlen(recipe->hook_post_install) - 1);
-            strncat(recipe->hook_post_install, "\n", FLUX_MAX_HOOK_LEN - strlen(recipe->hook_post_install) - 1);
+            if (!append_hook_line(recipe->hook_post_install, trimmed)) hook_overflow = 1;
             continue;
         }
 
@@ -131,5 +137,9 @@ int parse_kotodama(flux_recipe_t *recipe, const char *path) {
     }
 
     fclose(f);
+    if (hook_overflow) {
+        flux_err("%s: a hook is longer than %d bytes, move its body into a script in files/", path, FLUX_MAX_HOOK_LEN - 1);
+        return FLUX_ERR_KOTODAMA;
+    }
     return FLUX_ERR_NONE;
 }
