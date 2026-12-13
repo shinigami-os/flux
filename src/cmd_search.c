@@ -1,6 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #include "../include/flux.h"
 #include "../include/util.h"
 #include "../include/parser.h"
@@ -17,6 +22,46 @@ static void print_result(const char *name, const char *source, const char *descr
     print_header(header_printed);
     if (flux_colors_enabled()) printf("\033[32m%-24s\033[0m %-9s  %s\n", name, source, description);
     else printf("%-24s %-9s  %s\n", name, source, description);
+}
+
+// flux install falls back to Flathub, so its apps are listed too: flatpak's own appstream data, no network, no shell
+static void search_flathub(const char *query, int *header_printed) {
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        dup2(fds[1], 1);
+        if (null >= 0) dup2(null, 2);
+        close(fds[0]);
+        close(fds[1]);
+        execlp("flatpak", "flatpak", "search", "--columns=application,description", query, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    FILE *f = fdopen(fds[0], "r");
+    if (f) {
+        char line[1024], last[1024] = "";
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\n")] = '\0';
+            char *tab = strchr(line, '\t');
+            if (!tab) continue;
+            *tab = '\0';
+            // a remote added both system-wide and per user lists each app twice, one after the other
+            if (strcmp(line, last) == 0) continue;
+            snprintf(last, sizeof(last), "%s", line);
+            print_result(line, "flathub", tab + 1, header_printed);
+        }
+        fclose(f);
+    } else {
+        close(fds[0]);
+    }
+    waitpid(pid, NULL, 0);
 }
 
 int flux_search(int argc, char **argv, const char *usage) {
@@ -74,7 +119,11 @@ int flux_search(int argc, char **argv, const char *usage) {
             }
         }
         alpine_repos_free(&repos);
+    } else {
+        flux_warn("the Alpine package index could not be read: run 'sudo flux check'");
     }
+
+    search_flathub(query, &found);
 
     if (!found) {
         flux_warn("no results for '%s'", query);

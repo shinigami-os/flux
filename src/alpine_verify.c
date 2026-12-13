@@ -9,14 +9,22 @@
 #include "../include/util.h"
 
 int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz_path, const char *keys_dir) {
-    const char *sig_extract_dir = "/tmp/flux-build/apk-sig-extract";
+    char sig_extract_dir[] = "/tmp/flux-sig-XXXXXX";
+    if (!mkdtemp(sig_extract_dir)) return FLUX_ERR_CACHE;
+    char rmcmd[300];
+    snprintf(rmcmd, sizeof(rmcmd), "rm -rf \"%s\"", sig_extract_dir);
     char cmd[700];
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar -xzf \"%s\" -C \"%s\" 2>/dev/null",
-             sig_extract_dir, sig_extract_dir, sig_tar_gz_path, sig_extract_dir);
-    if (system(cmd) != 0) return FLUX_ERR_CACHE;
+    snprintf(cmd, sizeof(cmd), "tar -xzf \"%s\" -C \"%s\" 2>/dev/null", sig_tar_gz_path, sig_extract_dir);
+    if (system(cmd) != 0) {
+        system(rmcmd);
+        return FLUX_ERR_CACHE;
+    }
 
     DIR *d = opendir(sig_extract_dir);
-    if (!d) return FLUX_ERR_CACHE;
+    if (!d) {
+        system(rmcmd);
+        return FLUX_ERR_CACHE;
+    }
 
     char sig_filename[256] = {0};
     struct dirent *e;
@@ -30,11 +38,13 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
 
     if (sig_filename[0] == '\0') {
         flux_err("signature member has no .SIGN.RSA.* entry");
+        system(rmcmd);
         return FLUX_ERR_CACHE;
     }
     // untrusted (an attacker-controlled archive entry name) until this check passes - never build a shell command from it before validating
     if (!alpine_name_is_safe(sig_filename)) {
         flux_err("signature filename has unsafe characters, refusing");
+        system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
@@ -47,6 +57,7 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
     struct stat st;
     if (stat(key_path, &st) != 0) {
         flux_err("unknown Alpine signing key: %s", sig_filename + 10);
+        system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
@@ -55,8 +66,6 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
              key_path, sig_path, data_tar_gz_path);
     int ok = (system(verify_cmd) == 0);
 
-    char rmcmd[300];
-    snprintf(rmcmd, sizeof(rmcmd), "rm -rf \"%s\"", sig_extract_dir);
     system(rmcmd);
 
     if (!ok) flux_err("signature verification failed");

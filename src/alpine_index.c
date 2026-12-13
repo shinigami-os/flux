@@ -58,28 +58,37 @@ static int verify_and_extract_index(const char *tar_gz_path, char *out_index_pat
     struct stat st;
     if (stat(tar_gz_path, &st) != 0) return FLUX_ERR_SOURCE;
 
-    system("mkdir -p /tmp/flux-build");
-    const char *sig_path = "/tmp/flux-build/apkindex-sig.tar.gz";
-    const char *data_path = "/tmp/flux-build/apkindex-data.tar.gz";
-    if (alpine_gzip_extract_range(tar_gz_path, offsets[0], offsets[1] - offsets[0], sig_path) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
-    if (alpine_gzip_extract_range(tar_gz_path, offsets[1], (long)st.st_size - offsets[1], data_path) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    // a fresh directory per run: a fixed path under /tmp left behind by root made every later user run fail to read the
+    // index (flux search found no Alpine package), and two runs at once would overwrite each other's files
+    char work[] = "/tmp/flux-index-XXXXXX";
+    if (!mkdtemp(work)) return FLUX_ERR_GENERAL;
+    char sig_path[64], data_path[64];
+    snprintf(sig_path, sizeof(sig_path), "%s/sig.tar.gz", work);
+    snprintf(data_path, sizeof(data_path), "%s/data.tar.gz", work);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", work);
+
+    int ok = alpine_gzip_extract_range(tar_gz_path, offsets[0], offsets[1] - offsets[0], sig_path) == FLUX_ERR_NONE &&
+             alpine_gzip_extract_range(tar_gz_path, offsets[1], (long)st.st_size - offsets[1], data_path) == FLUX_ERR_NONE;
+    if (!ok) {
+        system(cmd);
+        return FLUX_ERR_GENERAL;
+    }
 
     if (alpine_verify_signature(data_path, sig_path, ALPINE_KEYS_DIR) != FLUX_ERR_NONE) {
         flux_err("APKINDEX signature verification failed, refusing to trust it");
-        remove(sig_path);
-        remove(data_path);
+        system(cmd);
         return FLUX_ERR_CACHE;
     }
 
-    const char *destdir = "/tmp/flux-alpine-index-extract";
-    char cmd[768];
-    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar -xzf \"%s\" -C \"%s\" APKINDEX", destdir, destdir, data_path, destdir);
-    int ok = (system(cmd) == 0);
-    remove(sig_path);
-    remove(data_path);
-    if (!ok) return FLUX_ERR_SOURCE;
+    char extract[256];
+    snprintf(extract, sizeof(extract), "tar -xzf \"%s\" -C \"%s\" APKINDEX", data_path, work);
+    if (system(extract) != 0) {
+        system(cmd);
+        return FLUX_ERR_SOURCE;
+    }
 
-    snprintf(out_index_path, 300, "%s/APKINDEX", destdir);
+    snprintf(out_index_path, 300, "%s/APKINDEX", work);
     return FLUX_ERR_NONE;
 }
 
@@ -114,6 +123,13 @@ int alpine_index_load(const char *tar_gz_path, alpine_index_t *index) {
     if (verify_and_extract_index(tar_gz_path, idx_path) != FLUX_ERR_NONE) return FLUX_ERR_SOURCE;
 
     FILE *f = fopen(idx_path, "rb");
+    // the open file stays readable once its directory is gone
+    char work[300];
+    snprintf(work, sizeof(work), "%s", idx_path);
+    *strrchr(work, '/') = '\0';
+    char rm[320];
+    snprintf(rm, sizeof(rm), "rm -rf \"%s\"", work);
+    system(rm);
     if (!f) return FLUX_ERR_SOURCE;
 
     fseek(f, 0, SEEK_END);
@@ -126,7 +142,6 @@ int alpine_index_load(const char *tar_gz_path, alpine_index_t *index) {
     size_t rd = fread(buf, 1, (size_t)size, f);
     fclose(f);
     buf[rd] = '\0';
-    system("rm -rf /tmp/flux-alpine-index-extract");
 
     alpine_pkg_t *pkgs = malloc(sizeof(alpine_pkg_t) * ALPINE_MAX_INDEX_PKGS);
     if (!pkgs) { free(buf); return FLUX_ERR_GENERAL; }
