@@ -24,15 +24,16 @@ static void print_result(const char *name, const char *source, const char *descr
     else printf("%-24s %-9s  %s\n", name, source, description);
 }
 
-// flux install falls back to Flathub, so its apps are listed too: flatpak's own appstream data, no network, no shell
-static void search_flathub(const char *query, int *header_printed) {
+// apps that only Flathub has (VS Code): flatpak's own appstream data, no network, no shell. Returns how many it listed
+static int search_flathub(const char *query, int *header_printed) {
+    int listed = 0;
     int fds[2];
-    if (pipe(fds) != 0) return;
+    if (pipe(fds) != 0) return 0;
     pid_t pid = fork();
     if (pid < 0) {
         close(fds[0]);
         close(fds[1]);
-        return;
+        return 0;
     }
     if (pid == 0) {
         int null = open("/dev/null", O_WRONLY);
@@ -56,12 +57,14 @@ static void search_flathub(const char *query, int *header_printed) {
             if (strcmp(line, last) == 0) continue;
             snprintf(last, sizeof(last), "%s", line);
             print_result(line, "flathub", tab + 1, header_printed);
+            listed++;
         }
         fclose(f);
     } else {
         close(fds[0]);
     }
     waitpid(pid, NULL, 0);
+    return listed;
 }
 
 int flux_search(int argc, char **argv, const char *usage) {
@@ -123,7 +126,8 @@ int flux_search(int argc, char **argv, const char *usage) {
         flux_warn("the Alpine package index could not be read: run 'sudo flux check'");
     }
 
-    search_flathub(query, &found);
+    if (search_flathub(query, &found) > 0)
+        printf("\nFlathub apps install with: sudo flux install --flatpak <app id>\n");
 
     if (!found) {
         flux_warn("no results for '%s'", query);

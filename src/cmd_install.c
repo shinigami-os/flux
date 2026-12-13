@@ -55,7 +55,7 @@ static int try_flatpak_fallback(const char *pkg) {
 
     if (n == 0) return FLUX_ERR_NOT_FOUND;
 
-    // an exact app id, as flux search lists it, is the answer even when longer ids contain it
+    // an exact app id, as flux search lists it, is the answer even when longer ids contain it (com.visualstudio.code)
     for (int i = 0; i < n; i++) {
         if (strcasecmp(matches[i], pkg) == 0) {
             if (i > 0) snprintf(matches[0], sizeof(matches[0]), "%s", matches[i]);
