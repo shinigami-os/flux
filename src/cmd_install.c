@@ -379,7 +379,16 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
     // -f only applies to what the user typed: a forced root still walks its deps (picking up ones a newer recipe added), but a dep that's installed and current is always skipped
     const alpine_repos_t *repos = NULL;
     if (recipe.rebuild_on[0][0] != '\0' && ensure_alpine_repos(ctx) == FLUX_ERR_NONE) repos = &ctx->repos;
-    if (has_source && !(g_force && is_requested_root(ctx, pkg)) && is_installed_and_current(pkg, &recipe, repos)) return FLUX_ERR_NONE;
+    if (!(g_force && is_requested_root(ctx, pkg)) && is_installed_and_current(pkg, &recipe, repos)) {
+        // still walked: a runtime dep that failed in an earlier run (the package itself installed) is otherwise never
+        // retried, and "flux install" again answered that everything was installed
+        for (int i = 0; i < FLUX_MAX_RDEPS; i++) {
+            if (recipe.rdeps[i][0] == '\0') continue;
+            int err = collect_deps(recipe.rdeps[i], ctx, queue, visited, visited_count);
+            if (err != FLUX_ERR_NONE) return err;
+        }
+        return FLUX_ERR_NONE;
+    }
 
     // decide whether THIS package needs its own build deps pulled in.
     int has_install_hook = (strlen(recipe.hook_install) != 0);
@@ -465,7 +474,6 @@ static int collect_files_from_destdir(const char *destdir, char files[][FLUX_MAX
     return FLUX_ERR_NONE;
 }
 
-// installs one resolved Alpine package name: no kotodama recipe, so no cache/build/hook machinery
 // apk's rule: packages that provide the same name with a version (icu-data-en and icu-data-full both provide
 // icu-data=78.3) are alternatives, and installing one replaces the other. Without it the second one stopped on a file
 // conflict, so Sleex (icu-data-full) could not join The Line (icu-data-en, through Hyprland's icu-libs). An installed
@@ -540,6 +548,7 @@ static int find_superseded(const alpine_repos_t *repos, const alpine_pkg_t *inco
     return err;
 }
 
+// installs one resolved Alpine package name: no kotodama recipe, so no cache/build/hook machinery
 static int try_alpine_install(const char *pkg, flux_config_t *config) {
     char arch[ALPINE_MAX_ARCH_LEN];
     if (alpine_arch_from_target(config->package_target, arch, sizeof(arch)) != FLUX_ERR_NONE) {
