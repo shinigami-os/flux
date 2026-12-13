@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -53,6 +54,15 @@ static int try_flatpak_fallback(const char *pkg) {
     pclose(f);
 
     if (n == 0) return FLUX_ERR_NOT_FOUND;
+
+    // an exact app id, as flux search lists it, is the answer even when longer ids contain it
+    for (int i = 0; i < n; i++) {
+        if (strcasecmp(matches[i], pkg) == 0) {
+            if (i > 0) snprintf(matches[0], sizeof(matches[0]), "%s", matches[i]);
+            n = 1;
+            break;
+        }
+    }
 
     int chosen = 0;
 
@@ -456,6 +466,80 @@ static int collect_files_from_destdir(const char *destdir, char files[][FLUX_MAX
 }
 
 // installs one resolved Alpine package name: no kotodama recipe, so no cache/build/hook machinery
+// apk's rule: packages that provide the same name with a version (icu-data-en and icu-data-full both provide
+// icu-data=78.3) are alternatives, and installing one replaces the other. Without it the second one stopped on a file
+// conflict, so Sleex (icu-data-full) could not join The Line (icu-data-en, through Hyprland's icu-libs). An installed
+// package that something else needs by its own name is never replaced.
+static int find_superseded(const alpine_repos_t *repos, const alpine_pkg_t *incoming, flux_config_t *config,
+                           char out[][ALPINE_MAX_NAME_LEN], int max, int *count) {
+    *count = 0;
+    alpine_dep_t provides[ALPINE_MAX_TOKENS_PER_LINE];
+    int provide_count = 0;
+    alpine_parse_dep_line(incoming->provides_raw, provides, ALPINE_MAX_TOKENS_PER_LINE, &provide_count);
+
+    char (*installed)[FLUX_MAX_NAME_LEN] = NULL;
+    int installed_count = 0;
+    for (int i = 0; i < provide_count; i++) {
+        const char *tok = provides[i].token;
+        if (!strchr(tok, '=') || strchr(tok, ':')) continue;
+        char bare[ALPINE_MAX_DEP_TOKEN_LEN];
+        alpine_strip_constraint(tok, bare, sizeof(bare));
+
+        if (!installed) {
+            installed = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * FLUX_MAX_NAME_LEN);
+            if (!installed) return FLUX_ERR_GENERAL;
+            flux_db_list_installed(installed, FLUX_MAX_INSTALL_QUEUE, &installed_count);
+        }
+        for (int j = 0; j < installed_count && *count < max; j++) {
+            if (strcmp(installed[j], incoming->name) == 0) continue;
+            flux_pkg_info_t info;
+            if (flux_db_read_info(installed[j], &info) != FLUX_ERR_NONE || strcmp(info.source, "alpine") != 0) continue;
+            const alpine_pkg_t *other = alpine_repos_find_by_name(repos, installed[j], NULL);
+            if (!other || !alpine_provides_matches(other->provides_raw, bare)) continue;
+            int dup = 0;
+            for (int k = 0; k < *count; k++)
+                if (strcmp(out[k], installed[j]) == 0) dup = 1;
+            if (!dup) snprintf(out[(*count)++], ALPINE_MAX_NAME_LEN, "%s", installed[j]);
+        }
+    }
+    if (*count == 0) {
+        free(installed);
+        return FLUX_ERR_NONE;
+    }
+
+    pkg_dep_cache_t *cache = malloc(sizeof(*cache));
+    if (!cache) {
+        free(installed);
+        return FLUX_ERR_GENERAL;
+    }
+    int err = FLUX_ERR_NONE;
+    for (int j = 0; j < installed_count && err == FLUX_ERR_NONE; j++) {
+        build_dep_cache(installed[j], config, repos, cache);
+        if (!cache->valid) continue;
+        for (int k = 0; k < *count && err == FLUX_ERR_NONE; k++) {
+            if (strcmp(installed[j], out[k]) == 0) continue;
+            int by_name = 0;
+            if (cache->is_kira) {
+                for (int r = 0; r < FLUX_MAX_RDEPS; r++)
+                    if (strcmp(cache->rdeps[r], out[k]) == 0) by_name = 1;
+            } else {
+                for (int t = 0; t < cache->token_count; t++) {
+                    char bare[ALPINE_MAX_DEP_TOKEN_LEN];
+                    alpine_strip_constraint(cache->tokens[t].token, bare, sizeof(bare));
+                    if (strcmp(bare, out[k]) == 0) by_name = 1;
+                }
+            }
+            if (by_name) {
+                flux_err("'%s' would replace '%s', which '%s' needs", incoming->name, out[k], installed[j]);
+                err = FLUX_ERR_DEPENDENCY;
+            }
+        }
+    }
+    free(cache);
+    free(installed);
+    return err;
+}
+
 static int try_alpine_install(const char *pkg, flux_config_t *config) {
     char arch[ALPINE_MAX_ARCH_LEN];
     if (alpine_arch_from_target(config->package_target, arch, sizeof(arch)) != FLUX_ERR_NONE) {
@@ -486,6 +570,8 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
     // overlapping with, mariadb-connector-c-dev - expected, not a packaging mistake)
     char direct_deps[ALPINE_MAX_RESOLVED_DEPS][ALPINE_MAX_NAME_LEN];
     int direct_dep_count = 0;
+    char superseded[8][ALPINE_MAX_NAME_LEN];
+    int superseded_count = 0;
     if (p) {
         found = *p;
         char dummy_conflicts[ALPINE_MAX_RESOLVED_DEPS][ALPINE_MAX_NAME_LEN];
@@ -493,6 +579,13 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
         alpine_resolve_deps(repos, &found, NULL, 0,
                              direct_deps, ALPINE_MAX_RESOLVED_DEPS, &direct_dep_count,
                              dummy_conflicts, ALPINE_MAX_RESOLVED_DEPS, &dummy_conflict_count);
+        if (find_superseded(repos, &found, config, superseded, 8, &superseded_count) != FLUX_ERR_NONE) {
+            if (own_repos) alpine_repos_free(repos);
+            return FLUX_ERR_DEPENDENCY;
+        }
+        // their files are taken over, not a conflict
+        for (int i = 0; i < superseded_count && direct_dep_count < ALPINE_MAX_RESOLVED_DEPS; i++)
+            snprintf(direct_deps[direct_dep_count++], ALPINE_MAX_NAME_LEN, "%s", superseded[i]);
         // repos may be freed below; these point into its raw_text and are never needed past this line
         found.depends_raw = NULL;
         found.provides_raw = NULL;
@@ -689,6 +782,12 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
     flux_db_register(&info, file_ptrs, file_count);
     free(installed_files);
     free(file_ptrs);
+
+    // after the new package owns the shared files, so removing the old one only deletes what is its own
+    for (int i = 0; i < superseded_count; i++) {
+        flux_step("%s replaces %s", found.name, superseded[i]);
+        flux_db_remove(superseded[i]);
+    }
 
     char cleanup[2048];
     snprintf(cleanup, sizeof(cleanup), "rm -rf \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\"",
