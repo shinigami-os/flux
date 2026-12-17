@@ -32,7 +32,7 @@ flux_cmd_t commands[] = {
     {"autoremove", flux_autoremove, "Remove all orphaned auto-installed dependencies", "flux autoremove [-n|--dry-run]"},
     {"why", flux_why, "Trace the dependency chain(s) keeping a package installed", "flux why <pkg>"},
     {"check", flux_check, "Check for package updates (read-only; add --files to also check for local modifications)", "flux check [--files]"},
-    {"upgrade", flux_upgrade, "Install whatever 'flux check' found", "flux upgrade"},
+    {"upgrade", flux_upgrade, "Install what the last 'flux check' found (it does not check again)", "flux upgrade"},
     {"checksum-backfill", flux_checksum_backfill, "Record checksums for installed packages that predate conffile protection", "flux checksum-backfill"},
     {"hold", flux_hold, "Keep packages as they are: never installed, upgraded or removed (none: list them)", "flux hold [<pkgs>]"},
     {"unhold", flux_unhold, "Let flux manage held packages again", "flux unhold <pkgs>"},

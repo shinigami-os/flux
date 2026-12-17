@@ -131,6 +131,10 @@ void flux_rebuild_stamp(const flux_recipe_t *recipe, const alpine_repos_t *repos
 // the binary cache key of a recipe: name, version, cflags and the stamp above
 int flux_recipe_cache_key(const flux_recipe_t *recipe, const alpine_repos_t *repos, const char *target, char *out, size_t outlen);
 int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX_NAME_LEN], int max, int *count);
+// what the last 'flux check' found, saved for 'flux upgrade' (name, tab, new version per line)
+#define FLUX_UPDATES_PATH "/var/lib/flux/updates"
+int flux_read_found_updates(char names[][FLUX_MAX_NAME_LEN], char versions[][FLUX_MAX_VERSION_LEN], int max);
+void flux_found_update_version(const char *name, char *out, size_t outlen);
 
 int flux_colors_enabled(void);
 void flux_set_quiet(int on);   // suppresses flux_step/flux_action/flux_ok while a batch progress bar owns the screen

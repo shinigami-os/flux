@@ -45,6 +45,18 @@ int flux_recipe_cache_key(const flux_recipe_t *recipe, const alpine_repos_t *rep
 }
 
 // a package whose rebuild_on moved (Qt, say) is rebuilt even though its recipe did not change
+// what this check found, with the version each one goes to: written to FLUX_UPDATES_PATH for 'flux upgrade'
+static char g_found_names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+static char g_found_versions[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_VERSION_LEN];
+static int g_found_count = 0;
+
+static void note_update(const char *name, const char *version) {
+    if (g_found_count >= FLUX_MAX_INSTALL_QUEUE) return;
+    strncpy(g_found_names[g_found_count], name, FLUX_MAX_NAME_LEN - 1);
+    strncpy(g_found_versions[g_found_count], version, FLUX_MAX_VERSION_LEN - 1);
+    g_found_count++;
+}
+
 static void collect_rebuilds(const flux_config_t *config, const alpine_repos_t *repos,
                              char outdated[][FLUX_MAX_NAME_LEN], int max, int *count) {
     char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
@@ -78,6 +90,7 @@ static void collect_rebuilds(const flux_config_t *config, const alpine_repos_t *
         strncpy(rows[rows_count].col1, names[i], FLUX_MAX_NAME_LEN - 1);
         snprintf(rows[rows_count].col2, sizeof(rows[rows_count].col2), "for %.96s", stamp);
         rows_count++;
+        note_update(names[i], info.version);
         strncpy(outdated[*count], names[i], FLUX_MAX_NAME_LEN - 1);
         (*count)++;
     }
@@ -113,6 +126,7 @@ static int collect_kotodama_updates(const flux_config_t *config, char outdated[]
 
         strncpy(rows[*count].col1, names[i], FLUX_MAX_NAME_LEN - 1);
         snprintf(rows[*count].col2, sizeof(rows[*count].col2), "%s -> %s", info.version, recipe.version);
+        note_update(names[i], recipe.version);
         strncpy(outdated[*count], names[i], FLUX_MAX_NAME_LEN - 1);
         (*count)++;
     }
@@ -147,6 +161,7 @@ static void collect_alpine_updates(const alpine_repos_t *repos, char outdated[][
         strncpy(rows[rows_count].col1, names[i], FLUX_MAX_NAME_LEN - 1);
         snprintf(rows[rows_count].col2, sizeof(rows[rows_count].col2), "%s -> %s", info.version, p->version);
         rows_count++;
+        note_update(names[i], p->version);
         strncpy(outdated[*count], names[i], FLUX_MAX_NAME_LEN - 1);
         (*count)++;
     }
@@ -197,6 +212,9 @@ static void collect_floating_git_updates(const flux_config_t *config,
         strncpy(rows[rows_count].col1, names[i], FLUX_MAX_NAME_LEN - 1);
         snprintf(rows[rows_count].col2, sizeof(rows[rows_count].col2), "%.8s -> %.8s", info.git_commit, remote_head);
         rows_count++;
+        char short_head[9];
+        snprintf(short_head, sizeof(short_head), "%.7s", remote_head);
+        note_update(names[i], short_head);
         strncpy(outdated[*count], names[i], FLUX_MAX_NAME_LEN - 1);
         (*count)++;
     }
@@ -271,6 +289,7 @@ int flux_sync_recipe_repo(flux_config_t *config, char *old_head_out, size_t old_
 
 int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX_NAME_LEN], int max, int *count) {
     *count = 0;
+    g_found_count = 0;
 
     char old_head[64] = {0};
     int have_old_head = 0;
@@ -304,5 +323,43 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     flux_held_list(held, FLUX_MAX_INSTALL_QUEUE, &held_count);
     for (int i = 0; i < held_count; i++)
         flux_step("%s is held: not checked ('sudo flux unhold %s' to let flux update it)", held[i], held[i]);
+
+    // what 'flux upgrade' installs, without checking again
+    FILE *f = fopen(FLUX_UPDATES_PATH ".new", "w");
+    if (f) {
+        for (int i = 0; i < g_found_count; i++)
+            fprintf(f, "%s\t%s\n", g_found_names[i], g_found_versions[i]);
+        if (fclose(f) != 0 || rename(FLUX_UPDATES_PATH ".new", FLUX_UPDATES_PATH) != 0)
+            flux_warn("could not save the updates for 'flux upgrade'");
+    }
     return FLUX_ERR_NONE;
+}
+
+// the last check's findings (FLUX_UPDATES_PATH): -1 when no check was saved
+int flux_read_found_updates(char names[][FLUX_MAX_NAME_LEN], char versions[][FLUX_MAX_VERSION_LEN], int max) {
+    FILE *f = fopen(FLUX_UPDATES_PATH, "r");
+    if (!f) return -1;
+    int count = 0;
+    char line[FLUX_MAX_NAME_LEN + FLUX_MAX_VERSION_LEN + 8];
+    while (count < max && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *tab = strchr(line, '\t');
+        if (!tab || tab == line) continue;
+        *tab = '\0';
+        snprintf(names[count], FLUX_MAX_NAME_LEN, "%s", line);
+        if (versions) snprintf(versions[count], FLUX_MAX_VERSION_LEN, "%s", tab + 1);
+        count++;
+    }
+    fclose(f);
+    return count;
+}
+
+// the version the last check found for `name`, "" if none
+void flux_found_update_version(const char *name, char *out, size_t outlen) {
+    out[0] = '\0';
+    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    char versions[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_VERSION_LEN];
+    int n = flux_read_found_updates(names, versions, FLUX_MAX_INSTALL_QUEUE);
+    for (int i = 0; i < n; i++)
+        if (strcmp(names[i], name) == 0) { snprintf(out, outlen, "%s", versions[i]); return; }
 }
