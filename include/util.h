@@ -20,6 +20,10 @@ void flux_run_triggers(void);
 int flux_db_read_info(const char *name, flux_pkg_info_t *info);
 int flux_db_set_auto_installed(const char *name, int auto_installed);
 int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count);
+// held packages (flux hold): one name per line in /var/lib/flux/held
+int flux_is_held(const char *name);
+int flux_held_list(char names[][FLUX_MAX_NAME_LEN], int max, int *count);
+int flux_held_set(const char *name, int held);
 void flux_split_git_source(const char *url, char *out_url, size_t out_url_len,
                             char *out_ref, size_t out_ref_len);
 int flux_resolve_git_remote_head(const char *url, const char *ref, char *out, size_t outlen);

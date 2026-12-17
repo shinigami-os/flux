@@ -264,6 +264,17 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
         (*visited_count)++;
     }
 
+    // a held package (flux hold) is left as it is: asked for by name it is refused, wanted as a dependency it is skipped
+    if (flux_is_held(pkg)) {
+        if (is_requested_root(ctx, pkg)) {
+            flux_err("%s is held - run 'sudo flux unhold %s' to install or upgrade it", pkg, pkg);
+            return FLUX_ERR_DEPENDENCY;
+        }
+        if (vidx < 0)
+            flux_warn("%s is held: left as it is, though this install wants it", pkg);
+        return FLUX_ERR_NONE;
+    }
+
     if (!flux_is_kira_pkg(pkg)) {
         for (int i = 0; i < ctx->forbidden_count; i++) {
             if (strcmp(ctx->forbidden[i], pkg) == 0) {

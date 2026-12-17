@@ -21,6 +21,8 @@ int flux_version(int argc, char **argv, const char *usage);
 int flux_sys(int argc, char **argv, const char *usage);
 int flux_why(int argc, char **argv, const char *usage);
 int flux_checksum_backfill(int argc, char **argv, const char *usage);
+int flux_hold(int argc, char **argv, const char *usage);
+int flux_unhold(int argc, char **argv, const char *usage);
 
 flux_cmd_t commands[] = {
     {"install", flux_install, "Install one or more packages (from cache or compile)", "flux install [-y] [-f] [-v] [--keep-build-deps] <pkgs>"},
@@ -32,6 +34,8 @@ flux_cmd_t commands[] = {
     {"check", flux_check, "Check for package updates (read-only; add --files to also check for local modifications)", "flux check [--files]"},
     {"upgrade", flux_upgrade, "Install whatever 'flux check' found", "flux upgrade"},
     {"checksum-backfill", flux_checksum_backfill, "Record checksums for installed packages that predate conffile protection", "flux checksum-backfill"},
+    {"hold", flux_hold, "Keep packages as they are: never installed, upgraded or removed (none: list them)", "flux hold [<pkgs>]"},
+    {"unhold", flux_unhold, "Let flux manage held packages again", "flux unhold <pkgs>"},
     {"info", flux_info, "Show package details, dependencies, recipes", "flux info <pkg>"},
     {"list", flux_list, "List installed packages", "flux list [-a]"},
     {"cache", flux_cache, "Manage binary cache", "flux cache clean [--all|--unused] [-y]"},
@@ -41,7 +45,7 @@ flux_cmd_t commands[] = {
 };
 
 static int needs_root(const char *name) {
-    static const char *const names[] = {"install", "remove", "autoremove", "upgrade", "check", "checksum-backfill", "build", "cache", NULL};
+    static const char *const names[] = {"install", "remove", "autoremove", "upgrade", "check", "checksum-backfill", "build", "cache", "unhold", NULL};
     for (int i = 0; names[i]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
     return 0;

@@ -1200,6 +1200,7 @@ int flux_autoremove_orphans(int *removed_count, int dry_run) {
             if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
             if (!info.auto_installed) continue;
             if (flux_pkg_is_protected(names[i])) continue;
+            if (flux_is_held(names[i])) continue;
 
             int needed = 0;
             for (int j = 0; j < count; j++) {
@@ -1640,4 +1641,62 @@ void flux_batch_progress_advance(const char *name) {
 
 void flux_batch_progress_end(void) {
     if (isatty(STDOUT_FILENO)) printf("\r\033[K");
+}
+
+#define FLUX_HELD_PATH "/var/lib/flux/held"
+
+int flux_held_list(char names[][FLUX_MAX_NAME_LEN], int max, int *count) {
+    *count = 0;
+    FILE *f = fopen(FLUX_HELD_PATH, "r");
+    if (!f) return FLUX_ERR_NONE;
+    char line[256];
+    while (*count < max && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '\0' || strlen(line) >= FLUX_MAX_NAME_LEN) continue;
+        strncpy(names[*count], line, FLUX_MAX_NAME_LEN - 1);
+        names[*count][FLUX_MAX_NAME_LEN - 1] = '\0';
+        (*count)++;
+    }
+    fclose(f);
+    return FLUX_ERR_NONE;
+}
+
+int flux_is_held(const char *name) {
+    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    int count = 0;
+    flux_held_list(names, FLUX_MAX_INSTALL_QUEUE, &count);
+    for (int i = 0; i < count; i++)
+        if (strcmp(names[i], name) == 0) return 1;
+    return 0;
+}
+
+// rewritten whole through a temporary file, then renamed: a crash never leaves half a list
+int flux_held_set(const char *name, int held) {
+    if (name[0] == '\0' || strlen(name) >= FLUX_MAX_NAME_LEN || strpbrk(name, "/\n ")) {
+        flux_err("'%s' is not a package name", name);
+        return FLUX_ERR_USAGE;
+    }
+    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    int count = 0;
+    flux_held_list(names, FLUX_MAX_INSTALL_QUEUE, &count);
+    mkdir("/var/lib/flux", 0755);
+    FILE *f = fopen(FLUX_HELD_PATH ".new", "w");
+    if (!f) {
+        flux_err("cannot write " FLUX_HELD_PATH);
+        return FLUX_ERR_GENERAL;
+    }
+    int listed = 0;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(names[i], name) == 0) {
+            listed = 1;
+            if (!held) continue;
+        }
+        fprintf(f, "%s\n", names[i]);
+    }
+    if (held && !listed) fprintf(f, "%s\n", name);
+    if (fclose(f) != 0 || rename(FLUX_HELD_PATH ".new", FLUX_HELD_PATH) != 0) {
+        flux_err("cannot write " FLUX_HELD_PATH);
+        return FLUX_ERR_GENERAL;
+    }
+    return FLUX_ERR_NONE;
 }

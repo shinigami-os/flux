@@ -57,6 +57,7 @@ static void collect_rebuilds(const flux_config_t *config, const alpine_repos_t *
     for (int i = 0; i < n && *count < max; i++) {
         flux_pkg_info_t info;
         if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
+        if (flux_is_held(names[i])) continue;
         if (strcmp(info.source, "kotodama") != 0) continue;
 
         char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
@@ -99,6 +100,7 @@ static int collect_kotodama_updates(const flux_config_t *config, char outdated[]
     for (int i = 0; i < n && *count < max; i++) {
         flux_pkg_info_t info;
         if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
+        if (flux_is_held(names[i])) continue;
         if (strcmp(info.source, "kotodama") != 0) continue;
 
         char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
@@ -136,6 +138,7 @@ static void collect_alpine_updates(const alpine_repos_t *repos, char outdated[][
     for (int i = 0; i < n && *count < max; i++) {
         flux_pkg_info_t info;
         if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
+        if (flux_is_held(names[i])) continue;
         if (strcmp(info.source, "alpine") != 0) continue; // empty/"kotodama" handled by the git-diff based check above
 
         const alpine_pkg_t *p = alpine_repos_find_by_name(repos, names[i], NULL);
@@ -171,6 +174,7 @@ static void collect_floating_git_updates(const flux_config_t *config,
     for (int i = 0; i < n && *count < max; i++) {
         flux_pkg_info_t info;
         if (flux_db_read_info(names[i], &info) != FLUX_ERR_NONE) continue;
+        if (flux_is_held(names[i])) continue;
         if (strcmp(info.source, "kotodama") != 0) continue;
 
         char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
@@ -294,5 +298,11 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     collect_rebuilds(config, have_alpine_repos ? &alpine_repos : NULL, outdated, max, count);
 
     if (have_alpine_repos) alpine_repos_free(&alpine_repos);
+
+    char held[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    int held_count = 0;
+    flux_held_list(held, FLUX_MAX_INSTALL_QUEUE, &held_count);
+    for (int i = 0; i < held_count; i++)
+        flux_step("%s is held: not checked ('sudo flux unhold %s' to let flux update it)", held[i], held[i]);
     return FLUX_ERR_NONE;
 }

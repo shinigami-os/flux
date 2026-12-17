@@ -20,6 +20,10 @@ int flux_remove(int argc, char **argv, const char *usage) {
     const char *pkg = argv[0];
     flux_action("Removing %s", pkg);
 
+    if (flux_is_held(pkg)) {
+        flux_err("%s is held - run 'sudo flux unhold %s' to remove it", pkg, pkg);
+        return FLUX_ERR_GENERAL;
+    }
     if (!flux_db_is_installed(pkg)) {
         flux_err("%s is not installed", pkg);
         return FLUX_ERR_NOT_FOUND;
