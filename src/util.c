@@ -1367,6 +1367,24 @@ void flux_rule(void) {
     printf("\n");
 }
 
+// "old -> new", padded to `width`: from the first part that differs (after the last '.', '-', '+', '_', '~' or ':' both
+// share), the old version in red and the new one in green, so what changed stands out (like nala)
+static void print_version_cell(const char *s, int width) {
+    int len = (int)strlen(s);
+    const char *arrow = strstr(s, " -> ");
+    if (!arrow || !flux_colors_enabled()) {
+        printf("%-*s", width, s);
+        return;
+    }
+    size_t old_len = (size_t)(arrow - s);
+    const char *next = arrow + 4;
+    size_t d = 0;
+    while (d < old_len && next[d] && s[d] == next[d]) d++;
+    while (d > 0 && !strchr(".-+_~:", s[d - 1])) d--;
+    printf("%.*s\033[31m%.*s\033[0m -> %.*s\033[1;32m%s\033[0m", (int)d, s, (int)(old_len - d), s + d, (int)d, next, next + d);
+    if (width > len) printf("%*s", width - len, "");
+}
+
 void flux_print_table(const char *title, const flux_table_row_t *rows, int count) {
     size_t w1 = 0, w2 = 0;
     for (int i = 0; i < count; i++) {
@@ -1380,8 +1398,11 @@ void flux_print_table(const char *title, const flux_table_row_t *rows, int count
         if (flux_colors_enabled()) printf("\033[0m");
     }
     flux_rule();
-    for (int i = 0; i < count; i++)
-        printf("  %-*s  %-*s\n", (int)w1, rows[i].col1, (int)w2, rows[i].col2);
+    for (int i = 0; i < count; i++) {
+        printf("  %-*s  ", (int)w1, rows[i].col1);
+        print_version_cell(rows[i].col2, (int)w2);
+        printf("\n");
+    }
     flux_rule();
 }
 
@@ -1408,9 +1429,8 @@ void flux_print_grid(const char *title, const flux_grid_item_t *items, int count
         for (int c = 0; c < cols; c++) {
             int idx = c * rows + r;
             if (idx >= count) continue;
-            char cell[192];
-            snprintf(cell, sizeof(cell), "%s  %s", items[idx].col1, items[idx].col2);
-            printf("%-*s", (int)cellw + 2, cell);
+            printf("%s  ", items[idx].col1);
+            print_version_cell(items[idx].col2, (int)cellw - (int)strlen(items[idx].col1));
         }
         printf("\n");
     }

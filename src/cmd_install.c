@@ -1290,7 +1290,11 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         strncpy(rows[i].col1, queue.pkgs[i].name, FLUX_MAX_NAME_LEN - 1);
 
         if (queue.pkgs[i].source == 'A') {
-            strncpy(rows[i].col2, queue.pkgs[i].version, sizeof(rows[i].col2) - 1);
+            flux_pkg_info_t old;
+            if (flux_db_read_info(queue.pkgs[i].name, &old) == FLUX_ERR_NONE && strcmp(old.version, queue.pkgs[i].version) != 0)
+                snprintf(rows[i].col2, sizeof(rows[i].col2), "%s -> %s", old.version, queue.pkgs[i].version);
+            else
+                strncpy(rows[i].col2, queue.pkgs[i].version, sizeof(rows[i].col2) - 1);
             total_download_bytes += queue.pkgs[i].size;
             continue;
         }
@@ -1302,11 +1306,18 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         memset(&r, 0, sizeof(r));
         parse_kotodama(&r, kp);
 
+        // a rolling recipe has no version of its own: the commit the last check found, else "latest"
+        char next[FLUX_MAX_VERSION_LEN];
+        snprintf(next, sizeof(next), "%s", r.version);
+        if (next[0] == '\0') {
+            flux_found_update_version(queue.pkgs[i].name, next, sizeof(next));
+            if (next[0] == '\0') snprintf(next, sizeof(next), "latest");
+        }
         flux_pkg_info_t old_info;
-        if (flux_db_read_info(queue.pkgs[i].name, &old_info) == FLUX_ERR_NONE && strcmp(old_info.version, r.version) != 0)
-            snprintf(rows[i].col2, sizeof(rows[i].col2), "%s -> %s", old_info.version, r.version);
+        if (flux_db_read_info(queue.pkgs[i].name, &old_info) == FLUX_ERR_NONE && strcmp(old_info.version, next) != 0)
+            snprintf(rows[i].col2, sizeof(rows[i].col2), "%s -> %s", old_info.version, next);
         else
-            strncpy(rows[i].col2, r.version, sizeof(rows[i].col2) - 1);
+            strncpy(rows[i].col2, next, sizeof(rows[i].col2) - 1);
     }
 
     char title[64];
