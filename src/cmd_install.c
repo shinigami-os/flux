@@ -1250,6 +1250,9 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         }
         int err = collect_deps(argv[i], &ctx, &queue, visited, &visited_count);
         if (err != FLUX_ERR_NONE) { alpine_repos_free(&ctx.repos); return err; }
+        // asked for by name, already there: it was wanted, not only a dependency (autoremove must keep it)
+        if (!g_auto_installed && flux_db_is_installed(argv[i]))
+            flux_db_set_auto_installed(argv[i], 0);
     }
 
     if (queue.count == 0) {
