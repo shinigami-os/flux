@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include "../include/flux.h"
 #include "../include/util.h"
 
@@ -40,7 +42,7 @@ flux_cmd_t commands[] = {
     {"list", flux_list, "List installed packages", "flux list [-a]"},
     {"cache", flux_cache, "Manage binary cache", "flux cache clean [--all|--unused] [-y]"},
     {"version", flux_version, "Show the installed flux version", "flux version"},
-    {"sys", flux_sys, "Check/upgrade flux itself, kira-base, the kernel - or clean up old kernels", "flux sys check | flux sys upgrade [flux|base|kernel] | flux sys clean kernel [--keep N]"},
+    {"sys", flux_sys, "Check/upgrade flux itself, kira-base, the kernel - or clean up old kernels", "flux sys check | flux sys upgrade [flux|base|kernel] | flux sys rollback base | flux sys clean kernel [--keep N]"},
     {NULL, NULL, NULL, NULL}
 };
 
@@ -49,6 +51,19 @@ static int needs_root(const char *name) {
     for (int i = 0; names[i]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
     return 0;
+}
+
+// one command at a time changes the system: the desktop looks for updates by itself, maybe while the user installs something.
+// The kernel drops the lock when flux exits, however it does. A flux started by a package's script runs under its parent's
+static void take_lock(void) {
+    if (getenv("FLUX_LOCKED")) return;
+    int fd = open("/run/flux.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        flux_warn("another flux command is running, waiting for it to finish");
+        flock(fd, LOCK_EX);
+    }
+    setenv("FLUX_LOCKED", "1", 1);
 }
 
 void flux_usage() {
@@ -88,10 +103,14 @@ int main(int argc, char **argv) {
         command = "version";
     for(int i = 0; commands[i].handler != NULL; i++){
         if(strcmp(command, commands[i].name) == 0){
-            if (needs_root(command) && geteuid() != 0) {
-                flux_err("'flux %s' changes the system and needs root - run: sudo flux %s", command, command);
+            int changes_system = needs_root(command) || (strcmp(command, "sys") == 0 && argc > 2 && strcmp(argv[2], "check") != 0);
+            if (changes_system && geteuid() != 0) {
+                const char *sub = strcmp(command, "sys") == 0 ? argv[2] : "";
+                flux_err("'flux %s%s%s' changes the system and needs root - run it with sudo", command, sub[0] ? " " : "", sub);
                 return FLUX_ERR_PERMISSION;
             }
+            if (changes_system)
+                take_lock();
             if (geteuid() == 0)
                 atexit(flux_run_triggers);
             return commands[i].handler(argc - 2, argv + 2, commands[i].usage);

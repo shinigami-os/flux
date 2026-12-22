@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <time.h>
+#include <unistd.h>
 #include "../include/flux.h"
 #include "../include/util.h"
 #include "../include/alpine.h"
@@ -12,25 +13,29 @@
 int flux_self_update(int argc, char **argv, const char *usage);
 int flux_base_update(int argc, char **argv, const char *usage);
 int flux_kernel_update(int argc, char **argv, const char *usage);
+int flux_base_rollback(void);
 
 static const char *strip_v(const char *tag) {
     return (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
 }
 
-static void check_for_flux_release(void) {
+// each returns FLUX_ERR_NONE when it could look, with an update (if any) added to `found` for FLUX_SYS_UPDATES_PATH
+static int check_for_flux_release(FILE *found) {
     char tag[64] = {0};
-    if (flux_fetch_latest_git_tag(FLUX_REPO_URL, tag, sizeof(tag)) != FLUX_ERR_NONE) return;
+    if (flux_fetch_latest_git_tag(FLUX_REPO_URL, tag, sizeof(tag)) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
 
     const char *version = strip_v(tag);
     if (strcmp(version, FLUX_VERSION) != 0) {
         flux_warn("a newer flux release is available: %s (current: %s)", version, FLUX_VERSION);
         printf("  run 'flux sys upgrade flux' to update\n");
+        if (found) fprintf(found, "flux\t%s\t%s\n", FLUX_VERSION, version);
     }
+    return FLUX_ERR_NONE;
 }
 
-static void check_for_base_release(void) {
+static int check_for_base_release(FILE *found) {
     FILE *rf = fopen("/etc/kira-release", "r");
-    if (!rf) return;
+    if (!rf) return FLUX_ERR_NONE;
 
     char line[128];
     char current[64] = {0};
@@ -42,36 +47,41 @@ static void check_for_base_release(void) {
         }
     }
     fclose(rf);
-    if (strlen(current) == 0) return;
+    if (strlen(current) == 0) return FLUX_ERR_NONE;
 
     char tag[64] = {0};
-    if (flux_fetch_latest_git_tag(KIRA_BASE_REPO_URL, tag, sizeof(tag)) != FLUX_ERR_NONE) return;
+    if (flux_fetch_latest_git_tag(KIRA_BASE_REPO_URL, tag, sizeof(tag)) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
 
     const char *version = strip_v(tag);
     if (strcmp(version, current) != 0) {
         flux_warn("a newer kira-base release is available: %s (current: %s)", version, current);
         printf("  run 'flux sys upgrade base' to update\n");
+        if (found) fprintf(found, "base\t%s\t%s\n", current, version);
     }
+    return FLUX_ERR_NONE;
 }
 
-static void check_for_kernel_release(const flux_config_t *config) {
-    if (strlen(config->binary_cache_url) == 0) return;
+static int check_for_kernel_release(const flux_config_t *config, FILE *found) {
+    if (strlen(config->binary_cache_url) == 0) return FLUX_ERR_NONE;
 
-    FILE *f = popen("uname -r", "r");
-    if (!f) return;
-    char current[128] = {0};
-    if (fgets(current, sizeof(current), f))
-        strip_newline(current);
-    pclose(f);
-    if (strlen(current) == 0) return;
+    char current[128];
+    if (flux_read_command("uname -r", current, sizeof(current)) != FLUX_ERR_NONE || strlen(current) == 0) return FLUX_ERR_NONE;
 
     char latest[128] = {0};
-    if (flux_fetch_latest_kernel_version(config->binary_cache_url, latest, sizeof(latest)) != FLUX_ERR_NONE) return;
+    if (flux_fetch_latest_kernel_version(config->binary_cache_url, latest, sizeof(latest)) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
+    if (strcmp(current, latest) == 0) return FLUX_ERR_NONE;
 
-    if (strcmp(current, latest) != 0) {
-        flux_warn("a newer kernel is available: %s (current: %s)", latest, current);
-        printf("  run 'flux sys upgrade kernel' to update\n");
+    char installed[192];
+    struct stat st;
+    snprintf(installed, sizeof(installed), "/boot/vmlinuz-%s", latest);
+    if (stat(installed, &st) == 0) {
+        flux_warn("kernel %s is installed, restart to use it (current: %s)", latest, current);
+        return FLUX_ERR_NONE;
     }
+    flux_warn("a newer kernel is available: %s (current: %s)", latest, current);
+    printf("  run 'flux sys upgrade kernel' to update\n");
+    if (found) fprintf(found, "kernel\t%s\t%s\n", current, latest);
+    return FLUX_ERR_NONE;
 }
 
 // musl's SONAME never bumps, so so:-resolution (alpine_resolve.c) needs no version pinning as long as this exists
@@ -93,11 +103,16 @@ static int sys_check(void) {
     if (flux_load_config(&config) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
 
     flux_action("Checking flux, kira-base, and the kernel");
-    check_for_flux_release();
-    check_for_base_release();
-    check_for_kernel_release(&config);
+    // saved for the desktop's Settings, whole or not at all: a check that could not reach one of them says nothing about it
+    FILE *found = geteuid() == 0 ? fopen(FLUX_SYS_UPDATES_PATH ".new", "w") : NULL;
+    int failed = check_for_flux_release(found) != FLUX_ERR_NONE;
+    failed |= check_for_base_release(found) != FLUX_ERR_NONE;
+    failed |= check_for_kernel_release(&config, found) != FLUX_ERR_NONE;
+    if (failed) flux_warn("not everything could be reached to look for updates");
+    if (found && (fclose(found) != 0 || failed || rename(FLUX_SYS_UPDATES_PATH ".new", FLUX_SYS_UPDATES_PATH) != 0))
+        remove(FLUX_SYS_UPDATES_PATH ".new");
     check_musl_soname(&config);
-    return FLUX_ERR_NONE;
+    return failed ? FLUX_ERR_NETWORK : FLUX_ERR_NONE;
 }
 
 static int sys_upgrade(int argc, char **argv) {
@@ -107,8 +122,9 @@ static int sys_upgrade(int argc, char **argv) {
         // same batch-resilience philosophy as a package batch install: one layer
         // failing to fetch/build shouldn't stop the other two from being tried
         int flux_err_r = flux_self_update(0, NULL, upgrade_usage);
-        int base_err = flux_base_update(0, NULL, upgrade_usage);
+        // the kernel first: the base then finds it installed and gives it its own, newer initramfs
         int kernel_err = flux_kernel_update(0, NULL, upgrade_usage);
+        int base_err = flux_base_update(0, NULL, upgrade_usage);
         if (flux_err_r != FLUX_ERR_NONE || base_err != FLUX_ERR_NONE || kernel_err != FLUX_ERR_NONE)
             return FLUX_ERR_GENERAL;
         return FLUX_ERR_NONE;
@@ -236,15 +252,7 @@ int flux_sys_clean_kernel(int argc, char **argv) {
         }
     }
 
-    if (removed > 0) {
-        if (system("command -v grub-mkconfig >/dev/null 2>&1") == 0) {
-            flux_step("updating grub...");
-            system("grub-mkconfig -o /boot/grub/grub.cfg");
-        } else if (system("command -v update-grub >/dev/null 2>&1") == 0) {
-            flux_step("updating grub...");
-            system("update-grub");
-        }
-    }
+    if (removed > 0) flux_update_grub();
 
     flux_ok("removed %d old kernel%s", removed, removed == 1 ? "" : "s");
     return FLUX_ERR_NONE;
@@ -266,6 +274,14 @@ int flux_sys(int argc, char **argv, const char *usage) {
 
     if (strcmp(argv[0], "upgrade") == 0)
         return sys_upgrade(argc - 1, argv + 1);
+
+    if (strcmp(argv[0], "rollback") == 0) {
+        if (argc != 2 || strcmp(argv[1], "base") != 0) {
+            flux_usage_error("flux sys rollback base");
+            return FLUX_ERR_USAGE;
+        }
+        return flux_base_rollback();
+    }
 
     if (strcmp(argv[0], "clean") == 0) {
         if (argc < 2 || strcmp(argv[1], "kernel") != 0) {

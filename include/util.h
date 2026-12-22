@@ -141,6 +141,14 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
 // what the last 'flux check' found, saved for 'flux upgrade' (name, tab, new version per line)
 #define FLUX_UPDATES_PATH "/var/lib/flux/updates"
 int flux_read_found_updates(char names[][FLUX_MAX_NAME_LEN], char versions[][FLUX_MAX_VERSION_LEN], int max);
+// what the last 'flux sys check' run as root found (flux|base|kernel, current version, new version, tabs between), for the
+// desktop's Settings; an upgrade takes its own line out
+#define FLUX_SYS_UPDATES_PATH "/var/lib/flux/sys-updates"
+void flux_sys_update_done(const char *name);
+// says what waits for a restart, one name per line; /run is empty again after it
+#define FLUX_RESTART_PATH "/run/flux-restart"
+void flux_restart_needed(const char *name);
+int flux_update_grub(void); // FLUX_ERR_NOT_FOUND without GRUB
 void flux_found_update_version(const char *name, char *out, size_t outlen);
 
 int flux_colors_enabled(void);

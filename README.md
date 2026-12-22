@@ -35,6 +35,7 @@ flux is a minimal package manager written in C: a single static binary that buil
 | `flux why <pkg>` | Trace the dependency chain(s) keeping a package installed |
 | `flux sys check` | Report whether a newer flux, kira-base, or kernel release is available |
 | `flux sys upgrade [flux\|base\|kernel] [-f] [--clean]` | Rebuild flux from the latest release tag, update kira-base's core image (musl, BusyBox, runit, eudev, curl), or download, verify and install the latest Shinigami kernel. No target does all three |
+| `flux sys rollback base` | Bring back the kira-base that the last `flux sys upgrade base` replaced (run it again to return) |
 | `flux sys clean kernel [--keep N] [-y]` | Remove old kernels beyond the newest N (default 2); the running kernel is never removed |
 | `flux checksum-backfill` | Record checksums for packages installed before modified-file tracking existed |
 
@@ -229,6 +230,18 @@ Neither touches flatpak - `flux install --flatpak <pkg>` is the only flatpak-awa
 - `boot <path>`: replaced on disk now, but only takes effect on the next reboot (runit's own `runit-init`/`runsvdir`/`runsv` binaries and the `runit/1,2,3` stage scripts - they're continuously running already, replacing the file doesn't change what's executing in memory).
 
 The new `/boot/initrd.img-<kernel>` is staged the same way, always reboot-required. `flux sys upgrade base` tells you at the end whether a reboot is needed.
+
+Before anything is replaced, the installed version of every file in that list is copied to `/var/lib/flux/base-previous`, laid out like a release with a manifest of its own (plus `absent <path>` for what the new release adds). `flux sys rollback base` applies it, after saving the base it replaces the same way, so a second rollback undoes the first. When the new base does not boot at all, kira-base's initramfs (26.12-6 and later) copies the files back by itself with `kira.base=previous` on the kernel's command line, without running anything from the installed system; `kira-grub` adds a menu entry for it.
+
+`flux sys upgrade` without a target does flux, then the kernel, then the base: the base only writes its initramfs for a kernel that is installed.
+
+## What the desktop reads
+
+- `/var/lib/flux/updates`: the packages the last `flux check` found (`name<TAB>version`), what `flux upgrade` installs.
+- `/var/lib/flux/sys-updates`: what the last `flux sys check` run as root found (`flux|base|kernel<TAB>current<TAB>new`). Only written when everything could be reached.
+- `/run/flux-restart`: what waits for a restart (`kernel`, `base`), gone after it.
+
+Commands that change the system take a lock (`/run/flux.lock`): a second one waits for the first to finish.
 
 ## Kernel updates (`flux sys upgrade kernel`)
 

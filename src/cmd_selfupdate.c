@@ -152,6 +152,7 @@ int flux_self_update(int argc, char **argv, const char *usage) {
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
     system(cmd);
 
+    flux_sys_update_done("flux");
     flux_ok("updated to %s (previous binary kept at %s)", version, backup);
     return FLUX_ERR_NONE;
 }

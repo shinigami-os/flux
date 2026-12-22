@@ -13,8 +13,8 @@ static const char *strip_v(const char *tag) {
     return (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
 }
 
-static int read_current_version(char *out, size_t outlen) {
-    FILE *f = fopen("/etc/kira-release", "r");
+static int read_base_version(const char *path, char *out, size_t outlen) {
+    FILE *f = fopen(path, "r");
     if (!f) return FLUX_ERR_NOT_FOUND;
 
     char line[128];
@@ -22,7 +22,7 @@ static int read_current_version(char *out, size_t outlen) {
     while (fgets(line, sizeof(line), f)) {
         strip_newline(line);
         if (strncmp(line, "KIRA_BASE_VERSION=", 18) == 0) {
-            strncpy(out, line + 18, outlen - 1);
+            snprintf(out, outlen, "%s", line + 18);
             found = 1;
             break;
         }
@@ -122,6 +122,100 @@ static void sync_base_services(const char *rootfs_dir, char (*new_services)[FLUX
     }
 }
 
+// what the last base update or rollback replaced, laid out like a release: 'flux sys rollback base' applies it like one, and
+// kira-base's initramfs copies it back by itself when booted with kira.base=previous
+#define FLUX_BASE_PREVIOUS "/var/lib/flux/base-previous"
+
+static int save_path(FILE *mf, const char *category, const char *target) {
+    struct stat st;
+    if (lstat(target, &st) != 0) {
+        fprintf(mf, "absent %s\n", target);
+        return FLUX_ERR_NONE;
+    }
+
+    char cmd[FLUX_MAX_PATH_LEN * 4];
+    snprintf(cmd, sizeof(cmd), "dst=\"" FLUX_BASE_PREVIOUS ".new%s\"; mkdir -p \"${dst%%/*}\" && cp -a \"%s\" \"$dst\"%s", target, target,
+             strcmp(category, "service") == 0 ? " && rm -rf \"$dst/supervise\" \"$dst/log/supervise\"" : "");
+    if (system(cmd) != 0) return FLUX_ERR_GENERAL;
+    fprintf(mf, "%s %s\n", category, target);
+    return FLUX_ERR_NONE;
+}
+
+// saves the installed version of everything the release in rootfs_dir is about to replace
+static int save_current_base(const char *rootfs_dir) {
+    char path[FLUX_MAX_PATH_LEN + 32];
+    snprintf(path, sizeof(path), "%s/etc/kira-update-manifest", rootfs_dir);
+    FILE *in = fopen(path, "r");
+    if (!in) {
+        flux_err("kira-update-manifest missing from release");
+        return FLUX_ERR_GENERAL;
+    }
+    system("rm -rf " FLUX_BASE_PREVIOUS ".new && mkdir -p " FLUX_BASE_PREVIOUS ".new/etc");
+    FILE *mf = fopen(FLUX_BASE_PREVIOUS ".new/etc/kira-update-manifest", "w");
+    if (!mf) {
+        fclose(in);
+        return FLUX_ERR_GENERAL;
+    }
+
+    int err = save_path(mf, "live", "/etc/kira-release");
+    char services[FLUX_MAX_BASE_SERVICES * 2][FLUX_MAX_NAME_LEN];
+    int service_count = 0;
+    char line[300];
+    while (err == FLUX_ERR_NONE && fgets(line, sizeof(line), in)) {
+        strip_newline(line);
+        char *target = strchr(line, ' ');
+        if (!target) continue;
+        *target++ = '\0';
+
+        if (strcmp(line, "register") == 0) {
+            target[strcspn(target, " ")] = '\0';
+            flux_pkg_info_t info;
+            memset(&info, 0, sizeof(info));
+            if (flux_db_read_info(target, &info) != FLUX_ERR_NONE || strcmp(info.source, "base") != 0) continue;
+            snprintf(path, sizeof(path), "/var/lib/flux/installed/%.64s/info", target);
+            err = save_path(mf, "live", path);
+        } else if (strncmp(target, "/etc/sv/", 8) == 0) { // "absent" ones too
+            if (service_count < FLUX_MAX_BASE_SERVICES)
+                snprintf(services[service_count++], FLUX_MAX_NAME_LEN, "%.63s", strrchr(target, '/') + 1);
+        } else if (strcmp(target, "/etc/kira-release") != 0) {
+            err = save_path(mf, strcmp(line, "absent") == 0 ? "live" : line, target);
+        }
+    }
+    fclose(in);
+
+    // and the services of the installed base that the release no longer has
+    FILE *rf = fopen(FLUX_BASE_SERVICES_RECORD, "r");
+    while (rf && service_count < FLUX_MAX_BASE_SERVICES * 2 && fgets(line, sizeof(line), rf)) {
+        strip_newline(line);
+        int known = line[0] == '\0';
+        for (int i = 0; i < service_count && !known; i++) known = strcmp(services[i], line) == 0;
+        if (!known) snprintf(services[service_count++], FLUX_MAX_NAME_LEN, "%.63s", line);
+    }
+    if (rf) fclose(rf);
+    for (int i = 0; i < service_count && err == FLUX_ERR_NONE; i++) {
+        snprintf(path, sizeof(path), "/etc/sv/%s", services[i]);
+        err = save_path(mf, "service", path);
+    }
+
+    // the initramfs a release replaces is not in its manifest (see apply_initramfs)
+    snprintf(path, sizeof(path), "%s/lib/modules", rootfs_dir);
+    DIR *d = opendir(path);
+    struct dirent *e;
+    while (d && err == FLUX_ERR_NONE && (e = readdir(d)) != NULL) {
+        snprintf(path, sizeof(path), "/boot/initrd.img-%.200s", e->d_name);
+        if (e->d_name[0] != '.' && access(path, F_OK) == 0) err = save_path(mf, "boot", path);
+    }
+    if (d) closedir(d);
+
+    if (fclose(mf) != 0) err = FLUX_ERR_GENERAL;
+    if (err == FLUX_ERR_NONE &&
+        system("rm -rf " FLUX_BASE_PREVIOUS " && mv " FLUX_BASE_PREVIOUS ".new " FLUX_BASE_PREVIOUS " && sync") == 0)
+        return FLUX_ERR_NONE;
+    system("rm -rf " FLUX_BASE_PREVIOUS ".new");
+    flux_err("could not keep a copy of the installed base in " FLUX_BASE_PREVIOUS " (disk full?), nothing was changed");
+    return FLUX_ERR_GENERAL;
+}
+
 static void apply_manifest(const char *rootfs_dir, int *boot_pending) {
     char manifest_path[FLUX_MAX_PATH_LEN + 32];
     snprintf(manifest_path, sizeof(manifest_path), "%s/etc/kira-update-manifest", rootfs_dir);
@@ -157,6 +251,11 @@ static void apply_manifest(const char *rootfs_dir, int *boot_pending) {
             continue;
         }
 
+        if (strcmp(category, "absent") == 0) {
+            if (remove(target) == 0) flux_step("removed %s", target);
+            continue;
+        }
+
         char src[FLUX_MAX_PATH_LEN + 16];
         snprintf(src, sizeof(src), "%s%s", rootfs_dir, target);
 
@@ -167,7 +266,7 @@ static void apply_manifest(const char *rootfs_dir, int *boot_pending) {
         }
 
         if (strcmp(category, "live") == 0) {
-            if (atomic_replace(src, target) == FLUX_ERR_NONE)
+            if (atomic_replace(src, target) == FLUX_ERR_NONE && strncmp(target, "/var/lib/flux/", 14) != 0)
                 flux_step("updated %s", target);
         } else if (strncmp(category, "restart:", 8) == 0) {
             if (atomic_replace(src, target) == FLUX_ERR_NONE) {
@@ -241,7 +340,7 @@ int flux_base_update(int argc, char **argv, const char *usage) {
     }
 
     char current[64];
-    if (read_current_version(current, sizeof(current)) != FLUX_ERR_NONE) {
+    if (read_base_version("/etc/kira-release", current, sizeof(current)) != FLUX_ERR_NONE) {
         flux_err("/etc/kira-release not found, is this a Kira system?");
         return FLUX_ERR_NOT_FOUND;
     }
@@ -300,6 +399,13 @@ int flux_base_update(int argc, char **argv, const char *usage) {
         return FLUX_ERR_GENERAL;
     }
 
+    // not when the same version is put back with -f: the copy would be of a half-applied or identical base
+    if (strcmp(version, current) != 0 && save_current_base(rootfs_dir) != FLUX_ERR_NONE) {
+        snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
+        system(cmd);
+        return FLUX_ERR_GENERAL;
+    }
+
     int boot_pending = 0;
     apply_manifest(rootfs_dir, &boot_pending);
     apply_initramfs(scratch, rootfs_dir, &boot_pending);
@@ -313,9 +419,44 @@ int flux_base_update(int argc, char **argv, const char *usage) {
         fclose(rf);
     }
 
-    flux_ok("kira-base updated to %s", version);
-    if (boot_pending)
-        flux_warn("reboot required to apply the new init/runit binaries and initramfs");
+    flux_sys_update_done("base");
+    flux_update_grub();
 
+    flux_ok("kira-base updated to %s ('flux sys rollback base' brings %s back)", version, current);
+    if (boot_pending) {
+        flux_restart_needed("base");
+        flux_warn("reboot required to apply the new init/runit binaries and initramfs");
+    }
+
+    return FLUX_ERR_NONE;
+}
+
+int flux_base_rollback(void) {
+    char current[64] = "unknown", previous[64];
+    read_base_version("/etc/kira-release", current, sizeof(current));
+    if (read_base_version(FLUX_BASE_PREVIOUS "/etc/kira-release", previous, sizeof(previous)) != FLUX_ERR_NONE) {
+        flux_err("no previous kira-base is kept on this system: 'flux sys upgrade base' keeps the one it replaces");
+        return FLUX_ERR_NOT_FOUND;
+    }
+
+    flux_action("Going back from kira-base %s to %s", current, previous);
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    const char *scratch = FLUX_BUILD_DIR "/base-rollback";
+    if (system("rm -rf " FLUX_BUILD_DIR "/base-rollback && cp -a " FLUX_BASE_PREVIOUS " " FLUX_BUILD_DIR "/base-rollback") != 0) {
+        flux_err("could not read the previous base");
+        return FLUX_ERR_GENERAL;
+    }
+    if (save_current_base(scratch) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+
+    int boot_pending = 0;
+    apply_manifest(scratch, &boot_pending);
+    system("rm -rf " FLUX_BUILD_DIR "/base-rollback");
+    flux_update_grub();
+
+    flux_ok("kira-base is %s again (the same command returns to %s)", previous, current);
+    if (boot_pending) {
+        flux_restart_needed("base");
+        flux_warn("reboot required to finish");
+    }
     return FLUX_ERR_NONE;
 }

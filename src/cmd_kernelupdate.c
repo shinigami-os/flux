@@ -149,19 +149,14 @@ int flux_kernel_update(int argc, char **argv, const char *usage) {
     if (strcmp(current, latest) != 0 && stat(old_modules_path, &old_mod_st) == 0)
         flux_step("old modules kept at %s (for rollback)", old_modules_path);
 
-    if (system("command -v grub-mkconfig >/dev/null 2>&1") == 0) {
-        flux_step("updating grub...");
-        system("grub-mkconfig -o /boot/grub/grub.cfg");
-    } else if (system("command -v update-grub >/dev/null 2>&1") == 0) {
-        flux_step("updating grub...");
-        system("update-grub");
-    } else {
+    if (flux_update_grub() != FLUX_ERR_NONE)
         flux_warn("grub not found, update your bootloader manually");
-    }
 
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
     system(cmd);
 
+    flux_sys_update_done("kernel");
+    flux_restart_needed("kernel");
     flux_ok("kernel updated to %s", latest);
 
     // the running kernel is never a candidate, so right after an update this keeps it (rollback)

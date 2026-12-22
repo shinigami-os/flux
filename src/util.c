@@ -1266,6 +1266,35 @@ int flux_run_script(const char *body, const char *env_prefix, int strict_errors)
     return ret;
 }
 
+int flux_update_grub(void) {
+    const char *cmd = NULL;
+    if (system("command -v grub-mkconfig >/dev/null 2>&1") == 0) cmd = "grub-mkconfig -o /boot/grub/grub.cfg";
+    else if (system("command -v update-grub >/dev/null 2>&1") == 0) cmd = "update-grub";
+    if (!cmd) return FLUX_ERR_NOT_FOUND;
+    flux_step("updating grub...");
+    system(cmd);
+    return FLUX_ERR_NONE;
+}
+
+void flux_sys_update_done(const char *name) {
+    FILE *in = fopen(FLUX_SYS_UPDATES_PATH, "r");
+    if (!in) return;
+    FILE *out = fopen(FLUX_SYS_UPDATES_PATH ".new", "w");
+    char line[512];
+    size_t len = strlen(name);
+    while (out && fgets(line, sizeof(line), in))
+        if (strncmp(line, name, len) != 0 || line[len] != '\t') fputs(line, out);
+    fclose(in);
+    if (out && fclose(out) == 0) rename(FLUX_SYS_UPDATES_PATH ".new", FLUX_SYS_UPDATES_PATH);
+}
+
+void flux_restart_needed(const char *name) {
+    FILE *f = fopen(FLUX_RESTART_PATH, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
 int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
