@@ -96,7 +96,8 @@ int flux_protect_conffiles(const char *pkg, const char *destdir, const char **pa
 // Alpine dependencies (direct_deps/direct_dep_count, may be NULL/0): e.g. mariadb-dev depends on and overlaps with
 // mariadb-connector-c-dev's shared client headers, and the two sometimes drift out of byte-sync in Alpine edge -
 // still fine, mariadb-dev's own copy is the one it was built to ship. staged_destdir is where the incoming files
-// were already extracted to, so their content is available to compare. fills owner_out/colliding_path_out on collision
+// were already extracted to, so their content is available to compare. A kira-* package and an Alpine one never conflict:
+// the first exists to stand in for the second. fills owner_out/colliding_path_out on collision
 int flux_check_file_conflicts(const char *pkg, const char **paths, int path_count, const char *staged_destdir,
                                const char direct_deps[][ALPINE_MAX_NAME_LEN], int direct_dep_count,
                                char *owner_out, size_t owner_outlen,

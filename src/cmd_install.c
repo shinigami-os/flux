@@ -12,6 +12,7 @@
 #include "../include/parser.h"
 #include "../include/alpine.h"
 #include "../include/sha256.h"
+#include "../include/history.h"
 
 static int g_auto_installed = 0;
 static int g_yes = 0;
@@ -28,6 +29,9 @@ static int g_verbose = 0;
 static int g_keep_build_deps = 0;
 // set right before installing a resolved queue, so try_alpine_install() reuses the index that walk already loaded instead of refetching it per package
 static alpine_repos_t *g_active_repos = NULL;
+// the batch being installed, and how far it is
+static const flux_install_queue_t *g_queue = NULL;
+static int g_queue_at = 0;
 
 static int run_install(int argc, char **argv, const char *usage, flux_config_t *config);
 int flux_install(int argc, char **argv, const char *usage);
@@ -469,6 +473,26 @@ static int copy_destdir_to_root(const char *destdir) {
     return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
+// two of Kira's own packages with the same file: a packaging mistake, and the second would silently break the first
+static int refuse_conflicts(const char *pkg, const char **files, int file_count, const char *destdir) {
+    char owner[FLUX_MAX_NAME_LEN] = {0}, path[FLUX_MAX_PATH_LEN] = {0};
+    // updated later in the same batch: the file may be moving from that one to this one
+    char (*coming)[ALPINE_MAX_NAME_LEN] = calloc(FLUX_MAX_INSTALL_QUEUE, sizeof(*coming));
+    int coming_count = 0;
+    for (int i = g_queue_at + 1; coming && g_queue && i < g_queue->count; i++)
+        snprintf(coming[coming_count++], sizeof(*coming), "%.63s", g_queue->pkgs[i].name);
+    int err = flux_check_file_conflicts(pkg, files, file_count, destdir, (const char (*)[ALPINE_MAX_NAME_LEN])coming, coming_count,
+                                         owner, sizeof(owner), path, sizeof(path));
+    free(coming);
+    if (err == FLUX_ERR_NONE) return FLUX_ERR_NONE;
+    if (g_force) {
+        flux_warn("%s takes %s over from '%s' (-f)", pkg, path, owner);
+        return FLUX_ERR_NONE;
+    }
+    flux_err("'%s' conflicts with already-installed '%s' over %s", pkg, owner, path);
+    return FLUX_ERR_GENERAL;
+}
+
 static int collect_files_from_destdir(const char *destdir, char files[][FLUX_MAX_PATH_LEN], const char **ptrs, int *count) {
     char find_cmd[512];
     snprintf(find_cmd, sizeof(find_cmd), "find \"%s\" \\( -type f -o -type l \\)", destdir);
@@ -777,6 +801,7 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
                             protected_paths, 64, &protected_count);
 
     flux_step("installing to system...");
+    flux_history_before(found.name, file_ptrs, file_count);
     if (copy_destdir_to_root(destdir) != FLUX_ERR_NONE) {
         flux_err("failed to copy files to system");
         free(installed_files);
@@ -980,12 +1005,19 @@ int flux_install(int argc, char **argv, const char *usage) {
         int file_count = 0;
         collect_files_from_destdir(destdir, installed_files, file_ptrs, &file_count);
 
+        if (refuse_conflicts(recipe.name, file_ptrs, file_count, destdir) != FLUX_ERR_NONE) {
+            free(installed_files);
+            free(file_ptrs);
+            return FLUX_ERR_GENERAL;
+        }
+
         char protected_paths[64][FLUX_MAX_PATH_LEN];
         int protected_count = 0;
         flux_protect_conffiles(recipe.name, destdir, file_ptrs, file_count,
                                 protected_paths, 64, &protected_count);
 
         flux_step("installing to system...");
+        flux_history_before(recipe.name, file_ptrs, file_count);
         if (copy_destdir_to_root(destdir) != FLUX_ERR_NONE) {
             flux_err("failed to copy cached files to system");
             free(installed_files);
@@ -1039,6 +1071,7 @@ int flux_install(int argc, char **argv, const char *usage) {
         struct tm *t_m = localtime(&now_m);
         strftime(info.install_date, sizeof(info.install_date), "%Y-%m-%d %H:%M:%S", t_m);
         info.auto_installed = g_auto_installed;
+        flux_history_before(recipe.name, NULL, 0);
         flux_db_register(&info, NULL, 0);
         flux_ok("%s v%s installed", pkg, recipe.version);
         return FLUX_ERR_NONE;
@@ -1164,12 +1197,19 @@ int flux_install(int argc, char **argv, const char *usage) {
     int file_count = 0;
     collect_files_from_destdir(destdir, installed_files, file_ptrs, &file_count);
 
+    if (refuse_conflicts(recipe.name, file_ptrs, file_count, destdir) != FLUX_ERR_NONE) {
+        free(installed_files);
+        free(file_ptrs);
+        return FLUX_ERR_GENERAL;
+    }
+
     char protected_paths[64][FLUX_MAX_PATH_LEN];
     int protected_count = 0;
     flux_protect_conffiles(recipe.name, destdir, file_ptrs, file_count,
                             protected_paths, 64, &protected_count);
 
     flux_step("installing to system...");
+    flux_history_before(recipe.name, file_ptrs, file_count);
     if (copy_destdir_to_root(destdir) != FLUX_ERR_NONE) {
         flux_err("failed to copy files to system");
         free(installed_files);
@@ -1441,12 +1481,14 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
     unsigned char installed_ok[FLUX_MAX_INSTALL_QUEUE];
     memset(installed_ok, 0, sizeof(installed_ok));
     g_active_repos = &ctx.repos;
+    g_queue = &queue;
     for (int i = 0; i < queue.count; i++) {
         int is_root = 0;
         for (int j = 0; j < argc; j++) {
             if (strcmp(argv[j], queue.pkgs[i].name) == 0) { is_root = 1; break; }
         }
         flux_batch_progress_advance(queue.pkgs[i].name);
+        g_queue_at = i;
         g_auto_installed = !is_root;
         g_force = is_root ? saved_force : 0; // deps are never force-reinstalled, only roots are - same rule as the single-package path
         g_skip_deps = 1;
@@ -1503,6 +1545,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
 
     g_auto_installed = 0;
     g_active_repos = NULL;
+    g_queue = NULL;
     g_force = saved_force;
     free(downloads);
     alpine_repos_free(&ctx.repos);

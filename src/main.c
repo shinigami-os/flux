@@ -7,6 +7,7 @@
 #include <sys/file.h>
 #include "../include/flux.h"
 #include "../include/util.h"
+#include "../include/history.h"
 
 
 int flux_install(int argc, char **argv, const char *usage);
@@ -25,6 +26,8 @@ int flux_why(int argc, char **argv, const char *usage);
 int flux_checksum_backfill(int argc, char **argv, const char *usage);
 int flux_hold(int argc, char **argv, const char *usage);
 int flux_unhold(int argc, char **argv, const char *usage);
+int flux_history(int argc, char **argv, const char *usage);
+int flux_undo(int argc, char **argv, const char *usage);
 
 flux_cmd_t commands[] = {
     {"install", flux_install, "Install one or more packages (from cache or compile)", "flux install [-y] [-f] [-v] [--keep-build-deps] <pkgs>"},
@@ -35,6 +38,8 @@ flux_cmd_t commands[] = {
     {"why", flux_why, "Trace the dependency chain(s) keeping a package installed", "flux why <pkg>"},
     {"check", flux_check, "Check for package updates (read-only; add --files to also check for local modifications)", "flux check [--files]"},
     {"upgrade", flux_upgrade, "Install what the last 'flux check' found (it does not check again)", "flux upgrade"},
+    {"history", flux_history, "List what flux installed, updated and removed, or one command's packages", "flux history [<number>]"},
+    {"undo", flux_undo, "Revert the last command: the old versions come back, what it installed goes", "flux undo [-y]"},
     {"checksum-backfill", flux_checksum_backfill, "Record checksums for installed packages that predate conffile protection", "flux checksum-backfill"},
     {"hold", flux_hold, "Keep packages as they are: never installed, upgraded or removed (none: list them)", "flux hold [<pkgs>]"},
     {"unhold", flux_unhold, "Let flux manage held packages again", "flux unhold <pkgs>"},
@@ -47,7 +52,7 @@ flux_cmd_t commands[] = {
 };
 
 static int needs_root(const char *name) {
-    static const char *const names[] = {"install", "remove", "autoremove", "upgrade", "check", "checksum-backfill", "build", "cache", "unhold", NULL};
+    static const char *const names[] = {"install", "remove", "autoremove", "upgrade", "check", "checksum-backfill", "build", "cache", "unhold", "undo", NULL};
     for (int i = 0; names[i]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
     return 0;
@@ -109,8 +114,10 @@ int main(int argc, char **argv) {
                 flux_err("'flux %s%s%s' changes the system and needs root - run it with sudo", command, sub[0] ? " " : "", sub);
                 return FLUX_ERR_PERMISSION;
             }
-            if (changes_system)
+            if (changes_system) {
                 take_lock();
+                flux_history_command(argc - 1, argv + 1);
+            }
             if (geteuid() == 0)
                 atexit(flux_run_triggers);
             return commands[i].handler(argc - 2, argv + 2, commands[i].usage);

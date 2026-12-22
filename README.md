@@ -26,6 +26,8 @@ flux is a minimal package manager written in C: a single static binary that buil
 | `flux autoremove` | Remove every installed package that's auto-installed and no longer needed by anything |
 | `flux check [--files]` | Sync the local recipe repo and the Alpine package index, then report which installed packages (kotodama or Alpine) have a newer version available. Read-only. `--files` also lists installed files modified since they were installed |
 | `flux upgrade` | Install whatever `flux check` found, in one batch |
+| `flux history [<number>]` | List the last commands that changed the system, or the packages one of them changed. No root needed |
+| `flux undo [-y]` | Revert the last command: the versions it replaced or removed come back, what it installed goes. Again: one more command back, three at most |
 | `flux search <query>` | Search available recipes by name or description |
 | `flux info <pkg>` | Show package details, dependencies, install status |
 | `flux list [-a]` | List installed packages, sorted alphabetically. `-a`/`--auto` also includes auto-installed deps |
@@ -56,9 +58,11 @@ There is no fallback between the two - a missing `kira-*` recipe is just a "pack
 
 Every `flux install` - one package or many, kotodama or Alpine - resolves the full dependency queue first and always shows a summary table (name, version) before asking to confirm, even for a single package with no extra dependencies. `-y` skips the prompt, not the resolution.
 
+Every command that installs, updates or removes something is written down in `/var/lib/flux/history`, with the files it replaced, kept for the last three as hard links (no copy, so they only take room once the new version is in; readable by root only). `flux undo` puts them back without downloading or building anything. It does not take back what a package's own scripts did, nor `flux sys upgrade` (`flux sys rollback base` does that for the base), and keeps the edits made to `/etc` since. With less than 3 GB free the old files are not kept, and flux says so.
+
 A few refusals are load-bearing, not incidental:
 - **Provenance conflicts.** If an Alpine package would be installed under a name already tracked from a *different* source (kotodama's own `musl` vs Alpine's `musl`, for example), flux refuses rather than silently overwrite it. `-f` overrides this, with a loud warning even then.
-- **File conflicts.** Before copying an Alpine package's files onto `/`, flux checks every path against every other installed package's own file list. A collision aborts the install, naming both packages and the path.
+- **File conflicts.** Before copying a package's files onto `/`, flux checks every path against the other installed packages' own file lists. A collision aborts the install, naming both packages and the path. A `kira-*` package and an Alpine one never collide: the first exists to stand in for the second. `-f` lets a `kira-*` package take the file over.
 - **kira-base is never touched.** `musl` and `busybox` (kira-base's own bootstrap layer) are treated as always-satisfied dependencies and never queued for install, no matter what pulls them in.
 - **Post-install triggers are shown before they run.** An Alpine package with a `.pre-install`/`.post-install`/`.trigger` script prints the script body and asks for explicit confirmation before executing it as root - this is third-party code, unlike a kotodama recipe's own `%post-install`.
 

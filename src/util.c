@@ -7,6 +7,7 @@
 #include "../include/parser.h"
 #include "../include/alpine.h"
 #include "../include/sha256.h"
+#include "../include/history.h"
 #include <time.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
@@ -599,6 +600,7 @@ int flux_db_register(const flux_pkg_info_t *info, const char **files, int file_c
     }
 
     if (write_info(info) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    flux_history_after(info->name, info->version);
 
     // (a truncated list would make files still shipped look gone)
     if (files && file_count > 0 && file_count < FLUX_MAX_INSTALLED_FILES) remove_stale_files(info->name, files, file_count);
@@ -682,6 +684,7 @@ int flux_db_remove(const char *name) {
     snprintf(dir, sizeof(dir), "/var/lib/flux/installed/%s", name);
     snprintf(info_path, sizeof(info_path), "/var/lib/flux/installed/%s/info", name);
     snprintf(files_path, sizeof(files_path), "/var/lib/flux/installed/%s/files", name);
+    flux_history_before(name, NULL, 0);
 
     FILE *f = fopen(files_path, "r");
     if (f) {
@@ -703,6 +706,7 @@ int flux_db_remove(const char *name) {
     remove(files_path);
     remove(sums_path);
     rmdir(dir);
+    flux_history_after(name, "-");
     return FLUX_ERR_NONE;
 }
 
@@ -1048,14 +1052,11 @@ int flux_check_file_conflicts(const char *pkg, const char **paths, int path_coun
             if (strcmp(names[i], direct_deps[d]) == 0) { is_direct_dep = 1; break; }
         if (is_direct_dep) continue; // pkg's own file legitimately supersedes its dependency's copy
 
-        // a kotodama package only ever exists to replace something Alpine also ships (e.g.
-        // kira-elogind standing in for elogind/libelogind) - this check only ever runs for an
-        // incoming Alpine package (the only caller is try_alpine_install), so if the file is
-        // already owned by an installed kotodama package, that from-source build is the one
-        // Kira actually chose to ship and always wins, same as the byte-identical case below
+        // a kotodama package can stand in for one Alpine also ships (kira-elogind for elogind/libelogind): between the
+        // two, the build Kira chose to ship is no conflict, whichever comes second. Two of the same kind are
         flux_pkg_info_t owner_info;
         if (flux_db_read_info(names[i], &owner_info) == FLUX_ERR_NONE &&
-            strcmp(owner_info.source, "kotodama") == 0) continue;
+            (strcmp(owner_info.source, "alpine") != 0) != flux_is_kira_pkg(pkg)) continue;
 
         char files_path[FLUX_MAX_PATH_LEN + 8];
         snprintf(files_path, sizeof(files_path), "/var/lib/flux/installed/%s/files", names[i]);
