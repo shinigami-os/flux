@@ -57,7 +57,7 @@ static int needs_root(const char *name) {
 // The kernel drops the lock when flux exits, however it does. A flux started by a package's script runs under its parent's
 static void take_lock(void) {
     if (getenv("FLUX_LOCKED")) return;
-    int fd = open("/run/flux.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open("/run/flux.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         flux_warn("another flux command is running, waiting for it to finish");

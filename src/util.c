@@ -1289,10 +1289,11 @@ void flux_sys_update_done(const char *name) {
 }
 
 void flux_restart_needed(const char *name) {
-    FILE *f = fopen(FLUX_RESTART_PATH, "a");
-    if (!f) return;
-    fprintf(f, "%s\n", name);
-    fclose(f);
+    // bases before 26.12-6 let everybody write in /run: a link planted there is not followed
+    int fd = open(FLUX_RESTART_PATH, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    dprintf(fd, "%s\n", name);
+    close(fd);
 }
 
 int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
