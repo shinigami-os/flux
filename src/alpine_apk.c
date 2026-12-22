@@ -16,8 +16,8 @@ int alpine_apk_download(const flux_config_t *config, const char *repo, const cha
     char url[FLUX_MAX_URL_LEN * 2];
     if (alpine_apk_url(config, repo, arch, name, version, url, sizeof(url)) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
 
-    system("mkdir -p /tmp/flux-build");
-    snprintf(path_out, path_outlen, "/tmp/flux-build/%s-%s.apk", name, version);
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    snprintf(path_out, path_outlen, FLUX_BUILD_DIR "/%s-%s.apk", name, version);
 
     struct stat st;
     if (stat(path_out, &st) == 0 && st.st_size > 0) return FLUX_ERR_NONE; // already fetched by a batch download pass
@@ -96,9 +96,8 @@ int alpine_apk_split_members(const char *apk_path, char *sig_path_out, char *con
     char *out_paths[3] = { sig_path_out, control_path_out, data_path_out };
     const char *suffixes[3] = { "sig", "control", "data" };
 
-    system("mkdir -p /tmp/flux-build");
     for (int i = 0; i < 3; i++) {
-        snprintf(out_paths[i], path_outlen, "/tmp/flux-build/apk-%s.tar.gz", suffixes[i]);
+        snprintf(out_paths[i], path_outlen, FLUX_BUILD_DIR "/apk-%s.tar.gz", suffixes[i]);
         if (alpine_gzip_extract_range(apk_path, bounds[i], bounds[i + 1] - bounds[i], out_paths[i]) != FLUX_ERR_NONE)
             return FLUX_ERR_GENERAL;
     }

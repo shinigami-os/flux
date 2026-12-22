@@ -8,6 +8,13 @@
 void flux_usage_error(const char *usage);
 
 int flux_load_config(flux_config_t *config);
+
+// sources, packages and builds, all handled as root: never under /tmp, where another user could make the folder first and
+// swap a file between its check and its use
+#define FLUX_BUILD_DIR "/var/cache/flux/build"
+int flux_make_build_dir(void);
+// everything cmd prints, without the final newline; fails when cmd does
+int flux_read_command(const char *cmd, char *out, size_t outlen);
 void strip_newline(char *s);
 char *trim_left(char *s);
 void trim_right(char *s);

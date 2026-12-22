@@ -81,11 +81,11 @@ int flux_build(int argc, char **argv, const char *usage) {
     char tarball[512];
     char destdir[256];
     char cmd[2048];
-    snprintf(build_dir, sizeof(build_dir), "/tmp/flux-build/%s", pkg);
-    snprintf(destdir,   sizeof(destdir),   "/tmp/flux-build/%s-destdir", pkg);
+    snprintf(build_dir, sizeof(build_dir), FLUX_BUILD_DIR "/%s", pkg);
+    snprintf(destdir,   sizeof(destdir),   FLUX_BUILD_DIR "/%s-destdir", pkg);
     tarball[0] = '\0';
 
-    system("mkdir -p /tmp/flux-build");
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
 
     int is_git = (!is_meta && strncmp(recipe.url, "git+", 4) == 0);
 
@@ -121,15 +121,9 @@ int flux_build(int argc, char **argv, const char *usage) {
         if (strlen(recipe.sha256) > 0) {
             flux_step("verifying commit...");
             char sha_cmd[640];
-            snprintf(sha_cmd, sizeof(sha_cmd),
-                     "git -C \"%s\" rev-parse HEAD | tr -d '\\n' > /tmp/flux_hash_actual", build_dir);
-            system(sha_cmd);
-            FILE *f = fopen("/tmp/flux_hash_actual", "r");
-            if (!f) return FLUX_ERR_GENERAL;
-            char actual[65] = {0};
-            fread(actual, 1, 64, f);
-            fclose(f);
-            remove("/tmp/flux_hash_actual");
+            snprintf(sha_cmd, sizeof(sha_cmd), "git -C \"%s\" rev-parse HEAD", build_dir);
+            char actual[65];
+            if (flux_read_command(sha_cmd, actual, sizeof(actual)) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
             if (strcmp(actual, recipe.sha256) != 0) {
                 flux_err("commit mismatch (expected %s, got %s)", recipe.sha256, actual);
                 return FLUX_ERR_GENERAL;
@@ -138,7 +132,7 @@ int flux_build(int argc, char **argv, const char *usage) {
     } else if (!is_meta) {
         const char *url_basename = strrchr(recipe.url, '/');
         url_basename = url_basename ? url_basename + 1 : recipe.url;
-        snprintf(tarball, sizeof(tarball), "/tmp/flux-build/%s", url_basename);
+        snprintf(tarball, sizeof(tarball), FLUX_BUILD_DIR "/%s", url_basename);
 
         flux_step("fetching source...");
         if (flux_download(recipe.url, tarball) != FLUX_ERR_NONE) {

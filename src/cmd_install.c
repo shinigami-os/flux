@@ -666,19 +666,25 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
     }
 
     flux_step("verifying signature...");
-    if (alpine_verify_signature(control_path, sig_path, ALPINE_KEYS_DIR) != FLUX_ERR_NONE) {
+    if (alpine_verify_signature(control_path, sig_path, ALPINE_KEYS_DIR) != FLUX_ERR_NONE ||
+        alpine_verify_control(control_path, found.checksum) != FLUX_ERR_NONE) {
+        remove(apk_path); // a retry must download it again, not find the same bad file
         return FLUX_ERR_CACHE;
     }
 
     char control_extract_dir[256];
-    snprintf(control_extract_dir, sizeof(control_extract_dir), "/tmp/flux-build/%s-apk-control", found.name);
+    snprintf(control_extract_dir, sizeof(control_extract_dir), FLUX_BUILD_DIR "/%s-apk-control", found.name);
     if (alpine_apk_extract(control_path, control_extract_dir) != FLUX_ERR_NONE) {
         flux_err("failed to extract control member for %s", found.name);
         return FLUX_ERR_GENERAL;
     }
+    if (alpine_verify_data(data_path, control_extract_dir) != FLUX_ERR_NONE) {
+        remove(apk_path);
+        return FLUX_ERR_CACHE;
+    }
 
     char destdir[256];
-    snprintf(destdir, sizeof(destdir), "/tmp/flux-build/%s-apk-destdir", found.name);
+    snprintf(destdir, sizeof(destdir), FLUX_BUILD_DIR "/%s-apk-destdir", found.name);
     flux_step("extracting...");
     if (alpine_apk_extract(data_path, destdir) != FLUX_ERR_NONE) {
         flux_err("failed to extract %s", found.name);
@@ -930,7 +936,7 @@ int flux_install(int argc, char **argv, const char *usage) {
 
     // meta-packages never touch the binary cache
     char destdir[256];
-    snprintf(destdir, sizeof(destdir), "/tmp/flux-build/%s-destdir", pkg);
+    snprintf(destdir, sizeof(destdir), FLUX_BUILD_DIR "/%s-destdir", pkg);
     char cache_key[256];
     memset(cache_key, 0, sizeof(cache_key));
     char cache_path[FLUX_MAX_PATH_LEN];
@@ -945,8 +951,8 @@ int flux_install(int argc, char **argv, const char *usage) {
                 flux_step("cache hit: %s", cache_path);
                 if (flux_cache_verify(cache_path, config.flux_pub_path) == FLUX_ERR_NONE) {
                     char cmd[1024];
-                    snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\" && zstd -d \"%s\" -o /tmp/flux_cache_extract.tar && tar -C \"%s\" -xf /tmp/flux_cache_extract.tar && rm /tmp/flux_cache_extract.tar", destdir, cache_path, destdir);
-                    if (system(cmd) == 0)
+                    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && zstd -dc \"%s\" | tar -C \"%s\" -xf -", destdir, destdir, cache_path, destdir);
+                    if (flux_make_build_dir() == FLUX_ERR_NONE && system(cmd) == 0)
                         cache_hit = 1;
                 }
                 if (!cache_hit)
@@ -1042,12 +1048,11 @@ int flux_install(int argc, char **argv, const char *usage) {
     char tarball[512];
     char git_resolved_commit[65] = {0}; // set below for a git+ source, stays empty otherwise
 
-    snprintf(build_dir, sizeof(build_dir), "/tmp/flux-build/%s", pkg);
+    snprintf(build_dir, sizeof(build_dir), FLUX_BUILD_DIR "/%s", pkg);
     tarball[0] = '\0';
 
     char cmd[512];
-    snprintf(cmd, sizeof(cmd), "mkdir -p /tmp/flux-build");
-    system(cmd);
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
 
     int is_git = (has_source && strncmp(recipe.url, "git+", 4) == 0);
 
@@ -1074,15 +1079,8 @@ int flux_install(int argc, char **argv, const char *usage) {
         // recorded regardless of whether sha256 is set, so a floating source (no pin)
         // has something to compare its next remote check against
         char sha_cmd[640];
-        snprintf(sha_cmd, sizeof(sha_cmd),
-                 "git -C \"%s\" rev-parse HEAD | tr -d '\\n' > /tmp/flux_hash_actual", build_dir);
-        system(sha_cmd);
-        FILE *hf = fopen("/tmp/flux_hash_actual", "r");
-        if (hf) {
-            fread(git_resolved_commit, 1, 64, hf);
-            fclose(hf);
-        }
-        remove("/tmp/flux_hash_actual");
+        snprintf(sha_cmd, sizeof(sha_cmd), "git -C \"%s\" rev-parse HEAD", build_dir);
+        flux_read_command(sha_cmd, git_resolved_commit, sizeof(git_resolved_commit));
 
         // a rolling recipe leaves version empty - the commit it built is its version
         if (recipe.version[0] == '\0' && git_resolved_commit[0] != '\0')
@@ -1095,7 +1093,7 @@ int flux_install(int argc, char **argv, const char *usage) {
     } else if (has_source) {
         const char *url_basename = strrchr(recipe.url, '/');
         url_basename = url_basename ? url_basename + 1 : recipe.url;
-        snprintf(tarball, sizeof(tarball), "/tmp/flux-build/%s", url_basename);
+        snprintf(tarball, sizeof(tarball), FLUX_BUILD_DIR "/%s", url_basename);
 
         if (stat(tarball, &st) == 0 && st.st_size > 0) {
             // install_batch's download phase already pulled this one in as
@@ -1378,7 +1376,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
             alpine_apk_url(config, repo, arch, p->name, p->version, url, sizeof(url));
             strncpy(downloads[download_count].url, url, FLUX_MAX_URL_LEN - 1);
             snprintf(downloads[download_count].dest, sizeof(downloads[download_count].dest),
-                     "/tmp/flux-build/%s-%s.apk", p->name, p->version);
+                     FLUX_BUILD_DIR "/%s-%s.apk", p->name, p->version);
             downloads[download_count].known_size = p->size;
             download_count++;
             continue;
@@ -1406,13 +1404,17 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         url_basename = url_basename ? url_basename + 1 : r.url;
         strncpy(downloads[download_count].url, r.url, FLUX_MAX_URL_LEN - 1);
         snprintf(downloads[download_count].dest, sizeof(downloads[download_count].dest),
-                 "/tmp/flux-build/%s", url_basename);
+                 FLUX_BUILD_DIR "/%s", url_basename);
         downloads[download_count].known_size = 0;
         download_count++;
     }
 
     if (download_count > 0) {
-        system("mkdir -p /tmp/flux-build");
+        if (flux_make_build_dir() != FLUX_ERR_NONE) {
+            free(downloads);
+            alpine_repos_free(&ctx.repos);
+            return FLUX_ERR_GENERAL;
+        }
         // a non-NONE return here just means one or more items didn't pre-fetch - not fatal,
         // since each package's own install step below retries its own download if the file
         // isn't already there (see alpine_apk_download); only a package that fails *that*

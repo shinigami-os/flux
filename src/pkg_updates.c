@@ -11,12 +11,7 @@
 static int get_git_head(const char *repo_path, char *out, size_t outlen) {
     char cmd[FLUX_MAX_PATH_LEN + 32];
     snprintf(cmd, sizeof(cmd), "git -C \"%s\" rev-parse HEAD", repo_path);
-    FILE *f = popen(cmd, "r");
-    if (!f) return FLUX_ERR_GENERAL;
-    int ok = (fgets(out, outlen, f) != NULL);
-    pclose(f);
-    if (!ok) return FLUX_ERR_GENERAL;
-    strip_newline(out);
+    if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
     return strlen(out) > 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
@@ -249,7 +244,8 @@ int flux_sync_recipe_repo(flux_config_t *config, char *old_head_out, size_t old_
             flux_step("downloading recipe repo...");
 
             char tmp_tar[FLUX_MAX_PATH_LEN];
-            snprintf(tmp_tar, sizeof(tmp_tar), "/tmp/flux-recipes.tar.gz");
+            if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+            snprintf(tmp_tar, sizeof(tmp_tar), FLUX_BUILD_DIR "/flux-recipes.tar.gz");
 
             char archive_url[FLUX_MAX_URL_LEN + 32];
             snprintf(archive_url, sizeof(archive_url), "%s/archive/refs/heads/%s.tar.gz", FLUX_RECIPES_REPO_URL, FLUX_RECIPES_BRANCH);

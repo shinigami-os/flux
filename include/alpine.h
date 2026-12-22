@@ -36,7 +36,7 @@ typedef struct {
     const char *provides_raw;
 } alpine_pkg_t;
 
-#define ALPINE_MAX_INDEX_PKGS 24000 // edge main+community currently well under this
+#define ALPINE_MAX_INDEX_PKGS 48000 // per repo; edge's community alone is past 22600 (2026-12)
 
 typedef struct {
     char *raw_text;
@@ -47,7 +47,7 @@ typedef struct {
     // one here matches what a linear scan over pkgs[] in file order would have found, since a
     // plain post-sort bsearch gives no guarantee which of several equal-keyed entries it lands
     // on). alpine_index_find binary searches this instead of scanning pkgs[] itself - with up to
-    // ALPINE_MAX_INDEX_PKGS (24000) real entries and this called from inside dependency-resolution
+    // ALPINE_MAX_INDEX_PKGS real entries and this called from inside dependency-resolution
     // loops that are themselves O(installed-count) or worse, the linear scan was the dominant cost
     // by a wide margin. may be NULL (empty index or allocation failure); find() reports nothing found
     alpine_pkg_t **sorted;
@@ -117,5 +117,9 @@ int alpine_run_trigger_script(const char *body);
 
 // verifies data_tar_gz_path's compressed bytes against the detached RSA signature in sig_tar_gz_path, using a trusted key from keys_dir - matches Alpine's abuild-sign scheme (sha1/PKCS1v15), used for both .apk control members and APKINDEX.tar.gz
 int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz_path, const char *keys_dir);
+// a .apk's signature covers its control member alone. These tie the rest to it: the control member to the version the signed
+// index lists (its C: line, else any older signed build would do), the files to the hash the control member gives for them
+int alpine_verify_control(const char *control_tar_gz_path, const char *index_checksum);
+int alpine_verify_data(const char *data_tar_gz_path, const char *control_extract_dir);
 
 #endif

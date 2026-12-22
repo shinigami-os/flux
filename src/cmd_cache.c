@@ -172,7 +172,7 @@ static int cache_clean(int argc, char **argv, const char *usage) {
 
     // download scratch (sources, .apk files) is only ever reused by an interrupted install,
     // so it goes with a full clean. The Alpine index is kept: flux install needs it until the next flux check
-    if (all) system("rm -rf /tmp/flux-build");
+    if (all) system("rm -rf " FLUX_BUILD_DIR);
 
     flux_ok("removed %d file%s, %s freed", removed, removed == 1 ? "" : "s", freed);
     return FLUX_ERR_NONE;

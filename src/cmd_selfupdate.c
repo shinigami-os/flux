@@ -53,22 +53,22 @@ int flux_self_update(int argc, char **argv, const char *usage) {
     if (system("command -v gcc >/dev/null 2>&1") != 0 ||
         system("command -v make >/dev/null 2>&1") != 0) {
         flux_err("gcc/make not found, can't build flux from source");
-        flux_err("hint: run 'flux install build-essential' first");
+        flux_err("hint: run 'flux install kira-build-essential' first");
         return FLUX_ERR_BUILD;
     }
 
     int need_explicit_includes = 0;
     {
-        const char *test_src = "/tmp/flux_toolchain_test.c";
-        FILE *tf = fopen(test_src, "w");
-        if (!tf) { flux_err("can't write to /tmp"); return FLUX_ERR_GENERAL; }
+        const char *test_src = FLUX_BUILD_DIR "/toolchain_test.c";
+        FILE *tf = flux_make_build_dir() == FLUX_ERR_NONE ? fopen(test_src, "w") : NULL;
+        if (!tf) { flux_err("can't write to %s (need root?)", FLUX_BUILD_DIR); return FLUX_ERR_GENERAL; }
         fprintf(tf, "#include <stdio.h>\nint main(void){return 0;}\n");
         fclose(tf);
 
-        int tc = system("gcc /tmp/flux_toolchain_test.c -c -o /tmp/flux_toolchain_test.o >/dev/null 2>&1");
+        int tc = system("gcc " FLUX_BUILD_DIR "/toolchain_test.c -c -o " FLUX_BUILD_DIR "/toolchain_test.o >/dev/null 2>&1");
         if (tc != 0) {
             /* gcc may have wrong default sysroot from cross-build; try explicit include path */
-            tc = system("gcc -I/usr/include /tmp/flux_toolchain_test.c -c -o /tmp/flux_toolchain_test.o >/dev/null 2>&1");
+            tc = system("gcc -I/usr/include " FLUX_BUILD_DIR "/toolchain_test.c -c -o " FLUX_BUILD_DIR "/toolchain_test.o >/dev/null 2>&1");
             if (tc == 0) {
                 need_explicit_includes = 1;
                 flux_warn("gcc needs -I/usr/include (musl sysroot mismatch, will add to build)");
@@ -76,7 +76,7 @@ int flux_self_update(int argc, char **argv, const char *usage) {
         }
 
         remove(test_src);
-        remove("/tmp/flux_toolchain_test.o");
+        remove(FLUX_BUILD_DIR "/toolchain_test.o");
 
         if (tc != 0) {
             struct stat hst;
@@ -93,7 +93,7 @@ int flux_self_update(int argc, char **argv, const char *usage) {
 
     flux_action("Updating flux %s -> %s", FLUX_VERSION, version);
 
-    const char *scratch = "/tmp/flux-selfupdate";
+    const char *scratch = FLUX_BUILD_DIR "/selfupdate";
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
     system(cmd);

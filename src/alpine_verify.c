@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include "../include/alpine.h"
 #include "../include/util.h"
+#include "../include/sha256.h"
 
 int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz_path, const char *keys_dir) {
     char sig_extract_dir[] = "/tmp/flux-sig-XXXXXX";
@@ -70,4 +71,33 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
 
     if (!ok) flux_err("signature verification failed");
     return ok ? FLUX_ERR_NONE : FLUX_ERR_CACHE;
+}
+
+int alpine_verify_control(const char *control_tar_gz_path, const char *index_checksum) {
+    char cmd[512], digest[64], actual[72];
+    snprintf(cmd, sizeof(cmd), "openssl dgst -sha1 -binary \"%s\" | openssl base64", control_tar_gz_path);
+    if (flux_read_command(cmd, digest, sizeof(digest)) != FLUX_ERR_NONE) return FLUX_ERR_CACHE;
+    snprintf(actual, sizeof(actual), "Q1%s", digest);
+    if (digest[0] == '\0' || strcmp(actual, index_checksum) != 0) {
+        flux_err("not the package the Alpine index lists (expected %s, got %s)", index_checksum, actual);
+        return FLUX_ERR_CACHE;
+    }
+    return FLUX_ERR_NONE;
+}
+
+int alpine_verify_data(const char *data_tar_gz_path, const char *control_extract_dir) {
+    char path[512], line[1024], expected[65] = {0}, actual[65];
+    snprintf(path, sizeof(path), "%s/.PKGINFO", control_extract_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return FLUX_ERR_CACHE;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "datahash = %64s", expected) == 1) break;
+    fclose(f);
+
+    flux_sha256_file(data_tar_gz_path, actual, sizeof(actual));
+    if (expected[0] == '\0' || strcmp(actual, expected) != 0) {
+        flux_err("the package's files are not the ones its signature covers");
+        return FLUX_ERR_CACHE;
+    }
+    return FLUX_ERR_NONE;
 }

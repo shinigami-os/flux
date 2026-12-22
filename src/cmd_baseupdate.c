@@ -274,7 +274,8 @@ int flux_base_update(int argc, char **argv, const char *usage) {
         return FLUX_ERR_GENERAL;
     }
 
-    const char *scratch = "/tmp/flux-base-update";
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    const char *scratch = FLUX_BUILD_DIR "/base-update";
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", scratch, scratch);
     system(cmd);

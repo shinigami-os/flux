@@ -9,12 +9,7 @@
 #include "../include/util.h"
 
 static int read_current_kernel(char *out, size_t outlen) {
-    FILE *f = popen("uname -r", "r");
-    if (!f) return FLUX_ERR_GENERAL;
-    int ok = fgets(out, outlen, f) != NULL;
-    pclose(f);
-    if (!ok) return FLUX_ERR_GENERAL;
-    strip_newline(out);
+    if (flux_read_command("uname -r", out, outlen) != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
     return strlen(out) > 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
@@ -22,18 +17,9 @@ int flux_fetch_latest_kernel_version(const char *cache_url, char *out, size_t ou
     char url[FLUX_MAX_URL_LEN + 32];
     snprintf(url, sizeof(url), "%s/kira-kernel/latest", cache_url);
 
-    const char *tmp = "/tmp/flux-kernel-latest";
     char cmd[512];
-    snprintf(cmd, sizeof(cmd), "curl -fsSL --max-time 15 -o \"%s\" \"%s\" 2>/dev/null", tmp, url);
-    if (system(cmd) != 0) return FLUX_ERR_NETWORK;
-
-    FILE *f = fopen(tmp, "r");
-    if (!f) { remove(tmp); return FLUX_ERR_GENERAL; }
-    int ok = fgets(out, outlen, f) != NULL;
-    fclose(f);
-    remove(tmp);
-    if (!ok) return FLUX_ERR_GENERAL;
-    strip_newline(out);
+    snprintf(cmd, sizeof(cmd), "curl -fsSL --max-time 15 \"%s\" 2>/dev/null", url);
+    if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
     return strlen(out) > 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
@@ -127,7 +113,8 @@ int flux_kernel_update(int argc, char **argv, const char *usage) {
     if (strcmp(cur_shina, new_shina) != 0)
         printf("  shinigami: %s -> %s\n", cur_shina, new_shina);
 
-    const char *scratch = "/tmp/flux-kernel-update";
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    const char *scratch = FLUX_BUILD_DIR "/kernel-update";
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\"", scratch, scratch);
     system(cmd);

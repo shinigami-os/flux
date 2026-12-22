@@ -91,6 +91,25 @@ int flux_load_config(flux_config_t *config) {
 }
 
 
+int flux_make_build_dir(void) {
+    mkdir("/var/cache/flux", 0755);
+    if (mkdir(FLUX_BUILD_DIR, 0700) != 0 && errno != EEXIST) {
+        flux_err("can't create %s", FLUX_BUILD_DIR);
+        return FLUX_ERR_GENERAL;
+    }
+    return FLUX_ERR_NONE;
+}
+
+int flux_read_command(const char *cmd, char *out, size_t outlen) {
+    out[0] = '\0';
+    FILE *f = popen(cmd, "r");
+    if (!f) return FLUX_ERR_GENERAL;
+    size_t n = fread(out, 1, outlen - 1, f);
+    out[n] = '\0';
+    strip_newline(out);
+    return pclose(f) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+}
+
 // empty out on any failure (missing file, command failure) rather than a partial/stale read
 // in-process (see sha256.c) - this used to shell out to sha256sum per file, which barely
 // mattered for one package's own install but made flux_checksum_backfill and flux_diff
@@ -733,11 +752,11 @@ int flux_extract_source(const char *fetched_path, const char *dest) {
     if (flux_is_zip_name(fetched_path)) {
         // unzip has no --strip-components equivalent, so extract to a scratch dir and move the top-level directory's contents up into dest
         snprintf(cmd, sizeof(cmd),
-            "rm -rf \"%s\" \"/tmp/flux_zip_extract\" && mkdir -p \"/tmp/flux_zip_extract\" \"%s\""
-            " && unzip -q \"%s\" -d \"/tmp/flux_zip_extract\""
-            " && mv /tmp/flux_zip_extract/*/* \"%s\"/ 2>/dev/null"
-            "; mv /tmp/flux_zip_extract/*/.[!.]* \"%s\"/ 2>/dev/null"
-            "; rm -rf \"/tmp/flux_zip_extract\"",
+            "rm -rf \"%s\" \"" FLUX_BUILD_DIR "/zip_extract\" && mkdir -p \"" FLUX_BUILD_DIR "/zip_extract\" \"%s\""
+            " && unzip -q \"%s\" -d \"" FLUX_BUILD_DIR "/zip_extract\""
+            " && mv " FLUX_BUILD_DIR "/zip_extract/*/* \"%s\"/ 2>/dev/null"
+            "; mv " FLUX_BUILD_DIR "/zip_extract/*/.[!.]* \"%s\"/ 2>/dev/null"
+            "; rm -rf \"" FLUX_BUILD_DIR "/zip_extract\"",
             dest, dest, fetched_path, dest, dest);
         return system(cmd);
     }
@@ -984,17 +1003,11 @@ void flux_split_git_source(const char *url, char *out_url, size_t out_url_len,
 int flux_resolve_git_remote_head(const char *url, const char *ref, char *out, size_t outlen) {
     char cmd[768];
     if (strlen(ref) > 0)
-        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" \"%s\" | cut -f1 | tr -d '\\n' > /tmp/flux_remote_head", url, ref);
+        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" \"%s\" | cut -f1 | tr -d '\\n'", url, ref);
     else
-        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" HEAD | cut -f1 | tr -d '\\n' > /tmp/flux_remote_head", url);
-    if (system(cmd) != 0) return -1;
-    FILE *f = fopen("/tmp/flux_remote_head", "r");
-    if (!f) return -1;
-    size_t n = fread(out, 1, outlen - 1, f);
-    out[n] = '\0';
-    fclose(f);
-    remove("/tmp/flux_remote_head");
-    return (n == 40) ? 0 : -1; // a real commit hash, not an empty/error result
+        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" HEAD | cut -f1 | tr -d '\\n'", url);
+    if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return -1;
+    return (strlen(out) == 40) ? 0 : -1; // a real commit hash, not an empty/error result
 }
 
 int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count) {
@@ -1238,8 +1251,8 @@ int flux_is_kira_pkg(const char *name) {
 int flux_run_script(const char *body, const char *env_prefix, int strict_errors) {
     if (!body || strlen(body) == 0) return 0;
 
-    system("mkdir -p /tmp/flux-build");
-    const char *script_path = "/tmp/flux-build/.flux_script.sh";
+    if (flux_make_build_dir() != FLUX_ERR_NONE) return FLUX_ERR_GENERAL;
+    const char *script_path = FLUX_BUILD_DIR "/.flux_script.sh";
     FILE *f = fopen(script_path, "w");
     if (!f) return FLUX_ERR_GENERAL;
     fprintf(f, "#!/bin/sh\n%s%s%s\n", strict_errors ? "set -e\n" : "", env_prefix ? env_prefix : "", body);
@@ -1255,27 +1268,11 @@ int flux_run_script(const char *body, const char *env_prefix, int strict_errors)
 
 int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
     char cmd[512];
-    snprintf(cmd, sizeof(cmd), "git ls-remote --tags --refs \"%s\" > /tmp/flux_git_tags_raw 2>/dev/null", repo_url);
-    if (system(cmd) != 0) {
-        remove("/tmp/flux_git_tags_raw");
-        return FLUX_ERR_NETWORK;
-    }
-
-    system("sed 's#.*refs/tags/##' /tmp/flux_git_tags_raw | sort -V | tail -1 > /tmp/flux_latest_tag");
-    remove("/tmp/flux_git_tags_raw");
-
-    FILE *f = fopen("/tmp/flux_latest_tag", "r");
-    if (!f) return FLUX_ERR_NETWORK;
-    if (!fgets(out, outlen, f)) {
-        fclose(f);
-        remove("/tmp/flux_latest_tag");
-        return FLUX_ERR_NOT_FOUND;
-    }
-    fclose(f);
-    remove("/tmp/flux_latest_tag");
-    strip_newline(out);
-    if (strlen(out) == 0) return FLUX_ERR_NOT_FOUND;
-    return FLUX_ERR_NONE;
+    snprintf(cmd, sizeof(cmd),
+             "tags=$(git ls-remote --tags --refs \"%s\" 2>/dev/null) || exit 1;"
+             " echo \"$tags\" | sed 's#.*refs/tags/##' | sort -V | tail -n 1", repo_url);
+    if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
+    return out[0] != '\0' ? FLUX_ERR_NONE : FLUX_ERR_NOT_FOUND;
 }
 
 int flux_colors_enabled(void) {
