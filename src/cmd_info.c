@@ -35,7 +35,7 @@ int flux_info(int argc, char **argv, const char *usage) {
     int have_db_info = installed && flux_db_read_info(pkg, &db_info) == FLUX_ERR_NONE;
 
     printf("\n");
-    if (c) printf("\033[1;35m%s\033[0m\n", has_recipe ? recipe.name : pkg);
+    if (c) printf(FLUX_BRIGHT "%s" FLUX_RESET "\n", has_recipe ? recipe.name : pkg);
     else printf("%s\n", has_recipe ? recipe.name : pkg);
     flux_rule();
     printf("  %-16s %s\n",   "version:",     has_recipe && recipe.version[0] != '\0' ? recipe.version : (have_db_info ? db_info.version : (has_recipe ? "latest commit" : "unknown")));
@@ -44,7 +44,7 @@ int flux_info(int argc, char **argv, const char *usage) {
     if (has_recipe && recipe.category[0] != '\0')
         printf("  %-16s %s\n", "category:", recipe.category);
     printf("  %-16s %dMB\n", "size:",        has_recipe ? recipe.size        : 0);
-    if (c) printf("  %-16s \033[%sm%s\033[0m\n", "status:", installed ? "32" : "33", installed ? "installed" : "not installed");
+    if (c) printf("  %-16s %s%s" FLUX_RESET "\n", "status:", installed ? FLUX_GREEN : FLUX_AMBER, installed ? "installed" : "not installed");
     else printf("  %-16s %s\n", "status:", installed ? "installed" : "not installed");
 
     if (have_db_info) {

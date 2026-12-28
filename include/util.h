@@ -119,6 +119,9 @@ int flux_is_archive_name(const char *name);
 int flux_extract_source(const char *fetched_path, const char *dest);
 int flux_cache_key(const char *name, const char *version, const char *cflags, const char *target, char *out, size_t outlen);
 int flux_cache_lookup(const char *key, char *path_out, size_t path_outlen);
+// whether the cache here or the remote one has it, without downloading it; *size: 0 when it is here or unknown
+int flux_cache_has(const char *key, long *size);
+int flux_cache_url(const char *key, char *out, size_t outlen);
 int flux_cache_lookup_local(const char *key, char *path_out, size_t path_outlen);
 int flux_cache_store(const char *key, const char *destdir, const char *secret_key_path);
 int flux_cache_verify(const char *path, const char *pub_path);
@@ -157,12 +160,24 @@ void flux_restart_needed(const char *name);
 int flux_update_grub(void); // FLUX_ERR_NOT_FOUND without GRUB
 void flux_found_update_version(const char *name, char *out, size_t outlen);
 
+// The Line's colors
+#define FLUX_RESET  "\033[0m"
+#define FLUX_ACCENT "\033[38;2;154;92;255m"
+#define FLUX_BRIGHT "\033[1;38;2;236;232;225m"
+#define FLUX_TEXT   "\033[38;2;236;232;225m"
+#define FLUX_MUTED  "\033[38;2;156;150;140m"
+#define FLUX_FAINT  "\033[38;2;119;113;106m"
+#define FLUX_GREY   "\033[38;2;90;84;76m"
+#define FLUX_GREEN  "\033[38;2;108;196;149m"
+#define FLUX_AMBER  "\033[38;2;232;176;75m"
+#define FLUX_RED    "\033[38;2;239;122;94m"
+
 int flux_colors_enabled(void);
-void flux_set_quiet(int on);   // suppresses flux_step/flux_action/flux_ok while a batch progress bar owns the screen
-int  flux_is_quiet(void);
-void flux_log(const char *fmt, ...);
+const char *flux_color(const char *color); // color, or "" when stdout gets none
+void flux_set_quiet(int on);   // suppresses flux_step/flux_action/flux_ok during a batch without a live area
 void flux_ok(const char *fmt, ...);
 void flux_warn(const char *fmt, ...);
+void flux_note(const char *fmt, ...); // a warning for the log only, when there is a live area
 void flux_err(const char *fmt, ...);
 
 // UI toolkit: consistent styled output across every command, nala-style
@@ -191,7 +206,7 @@ void flux_print_grid(const char *title, const flux_grid_item_t *items, int count
 
 double flux_now_seconds(void);            // monotonic-ish wall clock for elapsed-time summaries
 
-int flux_download(const char *url, const char *dest); // silences curl's own meter, draws a styled progress bar instead
+int flux_download(const char *url, const char *dest);
 
 typedef struct {
     char url[FLUX_MAX_URL_LEN];
@@ -199,14 +214,7 @@ typedef struct {
     long known_size; // >0 if the caller already knows the size (skips the HEAD probe); 0 = probe it
 } flux_download_item_t;
 
-// same as flux_download but for several files at once: one bar tracking
-// cumulative bytes across the whole batch instead of one bar per file
-int flux_download_batch(const flux_download_item_t *items, int count);
-
-// count-based progress bar for a batch install: begin(total), advance(name) once per item
-// right before it starts, end() to clear the line
-void flux_batch_progress_begin(int total);
-void flux_batch_progress_advance(const char *name);
-void flux_batch_progress_end(void);
+int flux_download_batch(const flux_download_item_t *items, int count); // several files at once
+void flux_cache_items(const char *key, const char *url, long size, flux_download_item_t items[2]);
 
 #endif

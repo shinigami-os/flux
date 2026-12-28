@@ -3,6 +3,7 @@
 #include <string.h>
 #include "../include/flux.h"
 #include "../include/util.h"
+#include "../include/ui.h"
 
 // read-only: never installs or changes anything. 'flux upgrade' acts on exactly what this reports.
 int flux_check(int argc, char **argv, const char *usage) {
@@ -24,7 +25,13 @@ int flux_check(int argc, char **argv, const char *usage) {
 
     char outdated[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
     int outdated_count = 0;
-    flux_collect_package_updates(&config, outdated, FLUX_MAX_INSTALL_QUEUE, &outdated_count);
+    flux_ui_begin("check");
+    int err = flux_collect_package_updates(&config, outdated, FLUX_MAX_INSTALL_QUEUE, &outdated_count);
+    if (err != FLUX_ERR_NONE) {
+        flux_ui_end_failed(0);
+        return err;
+    }
+    flux_ui_end();
 
     if (outdated_count > 0)
         printf("\nRun 'flux upgrade' to install %s.\n", outdated_count == 1 ? "it" : "them");

@@ -13,14 +13,14 @@
 
 static void print_header(int *header_printed) {
     if (*header_printed) return;
-    if (flux_colors_enabled()) printf("\033[1m%-24s %-9s  DESCRIPTION\033[0m\n", "PACKAGE", "SOURCE");
+    if (flux_colors_enabled()) printf(FLUX_BRIGHT "%-24s %-9s  DESCRIPTION" FLUX_RESET "\n", "PACKAGE", "SOURCE");
     else printf("%-24s %-9s  DESCRIPTION\n", "PACKAGE", "SOURCE");
     *header_printed = 1;
 }
 
 static void print_result(const char *name, const char *source, const char *description, int *header_printed) {
     print_header(header_printed);
-    if (flux_colors_enabled()) printf("\033[32m%-24s\033[0m %-9s  %s\n", name, source, description);
+    if (flux_colors_enabled()) printf(FLUX_ACCENT "%-24s" FLUX_RESET " %-9s  %s\n", name, source, description);
     else printf("%-24s %-9s  %s\n", name, source, description);
 }
 

@@ -72,28 +72,20 @@ static void take_lock(void) {
 }
 
 void flux_usage() {
-    int c = flux_colors_enabled();
-    const char *bold = c ? "\033[1m" : "", *reset = c ? "\033[0m" : "";
-    const char *cyan = c ? "\033[36m" : "", *yellow = c ? "\033[33m" : "";
-    const char *green = c ? "\033[32m" : "", *magenta = c ? "\033[35m" : "", *dim = c ? "\033[2m" : "";
+    const char *bright = flux_color(FLUX_BRIGHT), *accent = flux_color(FLUX_ACCENT);
+    const char *muted = flux_color(FLUX_MUTED), *reset = flux_color(FLUX_RESET);
 
-    printf("\n");
-    printf("%s%sflux%s - the %sKira Linux%s package manager\n", bold, magenta, reset, bold, reset);
-    printf("%sby OxoGhost%s\n", dim, reset);
-    printf("\n");
+    printf("\n%sflux%s - the %sKira Linux%s package manager\n", accent, reset, bright, reset);
+    printf("%sby OxoGhost%s\n\n", muted, reset);
 
-    printf("%s%sUSAGE%s\n", bold, yellow, reset);
-    printf("  flux %s<command>%s [arguments]\n", cyan, reset);
-    printf("\n");
+    printf("%sUSAGE%s\n", bright, reset);
+    printf("  flux %s<command>%s [arguments]\n\n", accent, reset);
 
-    printf("%s%sCOMMANDS%s\n", bold, yellow, reset);
-    for (int i = 0; commands[i].handler != NULL; i++) {
-        printf("  %s%-30s%s%s%s%s\n", cyan, commands[i].usage, reset, green, commands[i].desc, reset);
-    }
-    printf("\n");
+    printf("%sCOMMANDS%s\n", bright, reset);
+    for (int i = 0; commands[i].handler != NULL; i++)
+        printf("  %s%-30s%s%s%s%s\n", accent, commands[i].usage, reset, muted, commands[i].desc, reset);
 
-    printf("%sRun 'flux help <command>' for more information on a command.%s\n", dim, reset);
-    printf("\n");
+    printf("\n%sRun 'flux help <command>' for more information on a command.%s\n\n", muted, reset);
 }
 
 int main(int argc, char **argv) {

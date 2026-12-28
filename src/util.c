@@ -8,6 +8,7 @@
 #include "../include/alpine.h"
 #include "../include/sha256.h"
 #include "../include/history.h"
+#include "../include/ui.h"
 #include <time.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
@@ -318,6 +319,7 @@ void flux_run_triggers(void) {
         struct stat st;
         int missing = g_triggers[i].cache && stat(g_triggers[i].prefix, &st) == 0 && stat(g_triggers[i].cache, &st) != 0;
         if (!g_triggers[i].dirty && !missing) continue;
+        g_triggers[i].dirty = 0;
         char cmd[512];
         // the tool may simply not be installed: nothing then reads the index either
         snprintf(cmd, sizeof(cmd), "{ %s; } >/dev/null 2>&1", g_triggers[i].cmd);
@@ -794,49 +796,58 @@ int flux_cache_lookup_local(const char *key, char *path_out, size_t path_outlen)
     return FLUX_ERR_NOT_FOUND;
 }
 
-int flux_cache_lookup(const char *key, char *path_out, size_t path_outlen) {
-    snprintf(path_out, path_outlen, "/var/cache/flux/%s.tar.zst", key);
-
-    struct stat st;
-    if (stat(path_out, &st) == 0) return FLUX_ERR_NONE;
-
+int flux_cache_url(const char *key, char *out, size_t outlen) {
     flux_config_t config;
     memset(&config, 0, sizeof(config));
-    if (flux_load_config(&config) != FLUX_ERR_NONE) return FLUX_ERR_NOT_FOUND;
-    if (strlen(config.binary_cache_url) == 0) return FLUX_ERR_NOT_FOUND;
+    if (flux_load_config(&config) != FLUX_ERR_NONE || config.binary_cache_url[0] == '\0') return FLUX_ERR_NOT_FOUND;
+    snprintf(out, outlen, "%s/packages/%s.tar.zst", config.binary_cache_url, key);
+    return FLUX_ERR_NONE;
+}
 
-    char remote_url[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN];
-    snprintf(remote_url, sizeof(remote_url), "%s/packages/%s.tar.zst", config.binary_cache_url, key);
-    char check_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN + 256];
+int flux_cache_has(const char *key, long *size) {
+    char path[FLUX_MAX_PATH_LEN], url[FLUX_MAX_URL_LEN];
+    *size = 0;
+    if (flux_cache_lookup_local(key, path, sizeof(path)) == FLUX_ERR_NONE) return 1;
+    if (flux_cache_url(key, url, sizeof(url)) != FLUX_ERR_NONE) return 0;
+
     // this runs once per from-source package during collection, all in quick succession - a bare,
     // un-retried HEAD request treats one transient hiccup as a hard cache miss, which then pulls in
     // that package's whole build-dep chain even though the later real install finds the cache fine
     // (35, 52, 56: a connection that was cut, which --retry leaves out)
-    snprintf(check_cmd, sizeof(check_cmd),
-             "for n in 1 2 3; do curl -sL -o /dev/null -f --head --retry 3 --retry-delay 1 --connect-timeout 5 \"%s\"; "
-             "r=$?; case $r in 35|52|56) sleep 1;; *) break;; esac; done; exit $r", remote_url);
-    if (system(check_cmd) != 0) return FLUX_ERR_NOT_FOUND;
+    char cmd[FLUX_MAX_URL_LEN + 256], length[32];
+    snprintf(cmd, sizeof(cmd),
+             "for n in 1 2 3; do curl -sL -o /dev/null -f --head --retry 3 --retry-delay 1 --connect-timeout 5 "
+             "-w '%%header{content-length}' \"%s\"; r=$?; case $r in 35|52|56) sleep 1;; *) break;; esac; done; exit $r", url);
+    if (flux_read_command(cmd, length, sizeof(length)) != FLUX_ERR_NONE) return 0;
+    *size = strtol(length, NULL, 10);
+    return 1;
+}
+
+int flux_cache_lookup(const char *key, char *path_out, size_t path_outlen) {
+    if (flux_cache_lookup_local(key, path_out, path_outlen) == FLUX_ERR_NONE) return FLUX_ERR_NONE;
+    long size;
+    char url[FLUX_MAX_URL_LEN];
+    if (!flux_cache_has(key, &size) || flux_cache_url(key, url, sizeof(url)) != FLUX_ERR_NONE) return FLUX_ERR_NOT_FOUND;
 
     flux_step("remote cache hit, downloading...");
-    system("mkdir -p /var/cache/flux");
+    mkdir("/var/cache/flux", 0755);
+    flux_download_item_t items[2];
+    flux_cache_items(key, url, size, items);
+    if (flux_download_batch(items, 2) == FLUX_ERR_NONE) return FLUX_ERR_NONE;
+    remove(items[0].dest);
+    remove(items[1].dest);
+    return FLUX_ERR_NOT_FOUND;
+}
 
-    char dl_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN * 2 + 128];
-
-    if (flux_download(remote_url, path_out) != FLUX_ERR_NONE) {
-        remove(path_out);
-        return FLUX_ERR_NOT_FOUND;
-    }
-
-    char sig_path[FLUX_MAX_PATH_LEN + 8];
-    snprintf(sig_path, sizeof(sig_path), "%s.minisig", path_out);
-    snprintf(dl_cmd, sizeof(dl_cmd), "curl -sfL --retry 3 --retry-all-errors -o \"%s\" \"%s/packages/%s.tar.zst.minisig\"", sig_path, config.binary_cache_url, key);
-    if (system(dl_cmd) != 0) {
-        remove(path_out);
-        remove(sig_path);
-        return FLUX_ERR_NOT_FOUND;
-    }
-
-    return FLUX_ERR_NONE;
+// the archive and its signature, the only two files of a cached package
+void flux_cache_items(const char *key, const char *url, long size, flux_download_item_t items[2]) {
+    memset(items, 0, 2 * sizeof(*items));
+    snprintf(items[0].url, sizeof(items[0].url), "%s", url);
+    snprintf(items[0].dest, sizeof(items[0].dest), "/var/cache/flux/%s.tar.zst", key);
+    items[0].known_size = size;
+    snprintf(items[1].url, sizeof(items[1].url), "%s.minisig", url);
+    snprintf(items[1].dest, sizeof(items[1].dest), "%s.minisig", items[0].dest);
+    items[1].known_size = 300; // a signature is about that long, close enough for the progress
 }
 
 // Neither debug symbols nor static archives are ever needed on an installed
@@ -1316,6 +1327,7 @@ int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
 int flux_colors_enabled(void) {
     static int checked = 0;
     static int enabled = 0;
+    if (flux_ui_on() && flux_ui_log_path()[0]) return 0; // stdout is the log
     if (!checked) {
         enabled = isatty(STDOUT_FILENO) && getenv("NO_COLOR") == NULL;
         checked = 1;
@@ -1323,68 +1335,60 @@ int flux_colors_enabled(void) {
     return enabled;
 }
 
+const char *flux_color(const char *color) {
+    return flux_colors_enabled() ? color : "";
+}
+
 static int g_quiet = 0;
 void flux_set_quiet(int on) { g_quiet = on; }
-int flux_is_quiet(void) { return g_quiet; }
 
-// glyph-prefixed, color-wrapped line with a trailing newline already included
-static void flux_vglyph(FILE *stream, const char *color, const char *glyph, const char *fmt, va_list ap) {
-    if (flux_colors_enabled()) fprintf(stream, "%s%s ", color, glyph);
-    else fprintf(stream, "%s ", glyph);
-    vfprintf(stream, fmt, ap);
-    if (flux_colors_enabled()) fprintf(stream, "\033[0m");
-    fputc('\n', stream);
+static void say(FILE *stream, const char *color, const char *glyph, const char *text) {
+    fprintf(stream, "%s%s%s %s\n", flux_color(color), glyph, flux_color(FLUX_RESET), text);
 }
 
-void flux_log(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    flux_vglyph(stdout, "\033[36m", "\xe2\x86\x92", fmt, ap); // → cyan
-    va_end(ap);
-}
+#define FORMAT(text, fmt) \
+    char text[1024]; \
+    va_list ap; \
+    va_start(ap, fmt); \
+    vsnprintf(text, sizeof(text), fmt, ap); \
+    va_end(ap)
 
 void flux_ok(const char *fmt, ...) {
     if (g_quiet) return;
-    va_list ap;
-    va_start(ap, fmt);
-    flux_vglyph(stdout, "\033[32m", "\xe2\x9c\x93", fmt, ap); // ✓ green
-    va_end(ap);
+    FORMAT(text, fmt);
+    flux_ui_note_ok(text);
+    say(stdout, FLUX_GREEN, "\xe2\x9c\x93", text); // ✓
+}
+
+void flux_note(const char *fmt, ...) {
+    FORMAT(text, fmt);
+    say(stdout, FLUX_AMBER, "!", text);
 }
 
 void flux_warn(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    flux_vglyph(stdout, "\033[33m", "!", fmt, ap); // yellow
-    va_end(ap);
+    FORMAT(text, fmt);
+    flux_ui_say(FLUX_AMBER, "!", text);
+    say(stdout, FLUX_AMBER, "!", text);
 }
 
 void flux_err(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    flux_vglyph(stderr, "\033[31m", "\xe2\x9c\x97", fmt, ap); // ✗ red
-    va_end(ap);
+    FORMAT(text, fmt);
+    flux_ui_note_error(text);
+    if (!flux_ui_in_item()) flux_ui_say(FLUX_RED, "\xe2\x9c\x97", text);
+    say(stderr, FLUX_RED, "\xe2\x9c\x97", text); // ✗
 }
 
 void flux_action(const char *fmt, ...) {
     if (g_quiet) return;
-    va_list ap;
-    va_start(ap, fmt);
-    if (flux_colors_enabled()) printf("\033[1;35m");
-    vprintf(fmt, ap);
-    if (flux_colors_enabled()) printf("\033[0m");
-    printf("\n");
-    va_end(ap);
+    FORMAT(text, fmt);
+    printf("%s%s%s\n", flux_color(FLUX_BRIGHT), text, flux_color(FLUX_RESET));
 }
 
 void flux_step(const char *fmt, ...) {
     if (g_quiet) return;
-    va_list ap;
-    va_start(ap, fmt);
-    if (flux_colors_enabled()) printf("  \033[36m\xe2\x80\xa2\033[0m "); // • dim cyan bullet
-    else printf("  * ");
-    vprintf(fmt, ap);
-    printf("\n");
-    va_end(ap);
+    FORMAT(text, fmt);
+    if (flux_colors_enabled()) printf("  %s\xe2\x80\xa2%s %s\n", FLUX_ACCENT, FLUX_RESET, text); // •
+    else printf("  * %s\n", text);
 }
 
 int flux_term_width(void) {
@@ -1395,11 +1399,13 @@ int flux_term_width(void) {
 }
 
 void flux_rule(void) {
-    int width = flux_term_width();
-    if (flux_colors_enabled()) printf("\033[2m");
-    for (int i = 0; i < width; i++) fputs("\xe2\x94\x80", stdout); // ─
-    if (flux_colors_enabled()) printf("\033[0m");
-    printf("\n");
+    int width = flux_term_width(), accent = width / 12;
+    fputs(flux_color(FLUX_ACCENT), stdout);
+    for (int i = 0; i < width; i++) {
+        if (i == accent) fputs(flux_color(FLUX_GREY), stdout);
+        fputs("\xe2\x94\x80", stdout); // ─
+    }
+    printf("%s\n", flux_color(FLUX_RESET));
 }
 
 // "old -> new", padded to `width`: from the first part that differs (after the last '.', '-', '+', '_', '~' or ':' both
@@ -1416,7 +1422,7 @@ static void print_version_cell(const char *s, int width) {
     size_t d = 0;
     while (d < old_len && next[d] && s[d] == next[d]) d++;
     while (d > 0 && !strchr(".-+_~:", s[d - 1])) d--;
-    printf("%.*s\033[31m%.*s\033[0m -> %.*s\033[1;32m%s\033[0m", (int)d, s, (int)(old_len - d), s + d, (int)d, next, next + d);
+    printf("%.*s" FLUX_RED "%.*s" FLUX_RESET " -> %.*s" FLUX_GREEN "%s" FLUX_RESET, (int)d, s, (int)(old_len - d), s + d, (int)d, next, next + d);
     if (width > len) printf("%*s", width - len, "");
 }
 
@@ -1428,9 +1434,7 @@ void flux_print_table(const char *title, const flux_table_row_t *rows, int count
         if (l2 > w2) w2 = l2;
     }
     if (title) {
-        if (flux_colors_enabled()) printf("\033[1m");
-        printf("%s\n", title);
-        if (flux_colors_enabled()) printf("\033[0m");
+        printf("%s%s%s\n", flux_color(FLUX_BRIGHT), title, flux_color(FLUX_RESET));
     }
     flux_rule();
     for (int i = 0; i < count; i++) {
@@ -1454,9 +1458,7 @@ void flux_print_grid(const char *title, const flux_grid_item_t *items, int count
     int rows = (count + cols - 1) / cols;
 
     if (title) {
-        if (flux_colors_enabled()) printf("\033[1m");
-        printf("%s\n", title);
-        if (flux_colors_enabled()) printf("\033[0m");
+        printf("%s%s%s\n", flux_color(FLUX_BRIGHT), title, flux_color(FLUX_RESET));
     }
     flux_rule();
     for (int r = 0; r < rows; r++) {
@@ -1477,244 +1479,6 @@ double flux_now_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
-static void format_bytes(double bytes, char *out, size_t outlen) {
-    static const char *units[] = {"B", "KB", "MB", "GB"};
-    int u = 0;
-    double v = bytes;
-    while (v >= 1024.0 && u < 3) { v /= 1024.0; u++; }
-    snprintf(out, outlen, "%.1f%s", v, units[u]);
-}
-
-// best-effort HEAD request; -1 if the server doesn't report a size
-static long fetch_content_length(const char *url) {
-    char cmd[FLUX_MAX_URL_LEN + 128];
-    snprintf(cmd, sizeof(cmd),
-        "curl -sIL --max-time 15 \"%s\" 2>/dev/null | tr -d '\\r'"
-        " | awk -F': ' 'tolower($1)==\"content-length\"{v=$2} END{print v}'", url);
-    FILE *f = popen(cmd, "r");
-    if (!f) return -1;
-    char buf[32] = {0};
-    long len = -1;
-    if (fgets(buf, sizeof(buf), f)) {
-        char *end;
-        long v = strtol(buf, &end, 10);
-        if (end != buf && v > 0) len = v;
-    }
-    pclose(f);
-    return len;
-}
-
-// curl's exit codes for a connection cut in the middle (short file, TLS, empty answer, send, receive, HTTP/2 stream):
-// the usual failure on a poor link, and the one its own --retry leaves out
-static int was_cut(int code) {
-    return code == 18 || code == 35 || code == 52 || code == 55 || code == 56 || code == 92;
-}
-
-// one curl run behind the progress bar: curl's exit code, -1 when it could not be started
-static int fetch_once(const char *url, const char *dest, const char *base, long total) {
-    int tty = isatty(STDOUT_FILENO);
-    const char *purple = flux_colors_enabled() ? "\033[38;2;170;0;255m" : "";
-    const char *reset = flux_colors_enabled() ? "\033[0m" : "";
-    remove(dest); // a stale leftover at dest would otherwise flash 100% for one frame before curl truncates it
-
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
-        execlp("curl", "curl", "-fL", "--retry", "3", "--max-time", "3600", "-o", dest, url, (char *)NULL);
-        _exit(127);
-    }
-
-    struct stat st;
-    double t_start = flux_now_seconds();
-    int status = 0;
-    pid_t w;
-    const int bar_w = 30;
-
-    while ((w = waitpid(pid, &status, WNOHANG)) == 0) {
-        if (tty) {
-            long cur = (stat(dest, &st) == 0) ? (long)st.st_size : 0;
-            double elapsed = flux_now_seconds() - t_start;
-            char cur_s[16], rate_s[16];
-            format_bytes((double)cur, cur_s, sizeof(cur_s));
-            format_bytes(elapsed > 0.1 ? (double)cur / elapsed : 0, rate_s, sizeof(rate_s));
-
-            if (total > 0) {
-                int pct = (int)((cur * 100) / total);
-                if (pct > 100) pct = 100;
-                int filled = pct * bar_w / 100;
-                char tot_s[16];
-                format_bytes((double)total, tot_s, sizeof(tot_s));
-                printf("\r  %s[", purple);
-                for (int i = 0; i < bar_w; i++)
-                    fputs(i < filled ? "\xe2\x96\x88" : "\xe2\x96\x91", stdout); // █ / ░
-                printf("]%s %3d%%  %s/%s  %s/s\033[K", reset, pct, cur_s, tot_s, rate_s);
-            } else {
-                printf("\r  %s\xe2\x86\x93%s %s  %s  %s/s\033[K", purple, reset, base, cur_s, rate_s);
-            }
-            fflush(stdout);
-        }
-        struct timespec ts = {0, 150000000L};
-        nanosleep(&ts, NULL);
-    }
-    if (w < 0) return -1;
-
-    if (tty) printf("\r\033[K");
-
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-}
-
-// downloads url to dest via a forked, silenced curl, drawing a Kira-purple
-// progress bar in its place instead of curl's own ASCII meter - falls back
-// to a plain byte counter when the server doesn't report a Content-Length,
-// and to two static lines (no live redraw) when stdout isn't a real tty
-int flux_download(const char *url, const char *dest) {
-    long total = fetch_content_length(url);
-    const char *base = strrchr(dest, '/');
-    base = base ? base + 1 : dest;
-    int tty = isatty(STDOUT_FILENO);
-
-    if (!tty) { printf("  \xe2\x86\x93 %s\n", base); fflush(stdout); } // ↓
-
-    int code = fetch_once(url, dest, base, total);
-    for (unsigned again = 1; again < 3 && was_cut(code); again++) {
-        sleep(again * 2);
-        code = fetch_once(url, dest, base, total);
-    }
-    if (code == 0) return FLUX_ERR_NONE;
-    remove(dest); // half a file must not pass for a fetched one
-    return code < 0 ? FLUX_ERR_GENERAL : FLUX_ERR_NETWORK;
-}
-
-// downloads several files sequentially behind one shared progress bar (bytes
-// done across the whole batch / bytes total across the whole batch), instead
-// of flux_download's one-bar-per-file - falls back to a plain per-file
-// counter if any server in the batch doesn't report a Content-Length
-int flux_download_batch(const flux_download_item_t *items, int count) {
-    if (count <= 0) return FLUX_ERR_NONE;
-    if (count == 1) return flux_download(items[0].url, items[0].dest);
-
-    long totals[FLUX_MAX_INSTALL_QUEUE];
-    long grand_total = 0;
-    int have_all_sizes = 1;
-    for (int i = 0; i < count && i < FLUX_MAX_INSTALL_QUEUE; i++) {
-        totals[i] = items[i].known_size > 0 ? items[i].known_size : fetch_content_length(items[i].url);
-        if (totals[i] < 0) have_all_sizes = 0;
-        else grand_total += totals[i];
-    }
-
-    int tty = isatty(STDOUT_FILENO);
-    const char *purple = flux_colors_enabled() ? "\033[38;2;170;0;255m" : "";
-    const char *reset = flux_colors_enabled() ? "\033[0m" : "";
-    const int bar_w = 30;
-    long done_bytes = 0;
-    int any_failed = 0;
-
-    printf("Downloading %d packages...\n", count);
-    fflush(stdout);
-    for (int i = 0; i < count; i++) {
-        const char *base = strrchr(items[i].dest, '/');
-        base = base ? base + 1 : items[i].dest;
-        if (!tty) { printf("  \xe2\x86\x93 %s (%d/%d)\n", base, i + 1, count); fflush(stdout); } // ↓
-        remove(items[i].dest);
-
-        pid_t pid = fork();
-        if (pid < 0) return FLUX_ERR_GENERAL;
-
-        if (pid == 0) {
-            int devnull = open("/dev/null", O_WRONLY);
-            if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); close(devnull); }
-            execlp("curl", "curl", "-fL", "--retry", "3", "--max-time", "3600", "-o", items[i].dest, items[i].url, (char *)NULL);
-            _exit(127);
-        }
-
-        struct stat st;
-        double t_start = flux_now_seconds();
-        int status = 0;
-        pid_t w;
-
-        while ((w = waitpid(pid, &status, WNOHANG)) == 0) {
-            if (tty) {
-                long cur = (stat(items[i].dest, &st) == 0) ? (long)st.st_size : 0;
-                double elapsed = flux_now_seconds() - t_start;
-                char cur_s[16], rate_s[16];
-                format_bytes((double)(done_bytes + cur), cur_s, sizeof(cur_s));
-                format_bytes(elapsed > 0.1 ? (double)cur / elapsed : 0, rate_s, sizeof(rate_s));
-
-                if (have_all_sizes && grand_total > 0) {
-                    int pct = (int)(((done_bytes + cur) * 100) / grand_total);
-                    if (pct > 100) pct = 100;
-                    int filled = pct * bar_w / 100;
-                    char tot_s[16];
-                    format_bytes((double)grand_total, tot_s, sizeof(tot_s));
-                    printf("\r  %s[", purple);
-                    for (int b = 0; b < bar_w; b++)
-                        fputs(b < filled ? "\xe2\x96\x88" : "\xe2\x96\x91", stdout); // █ / ░
-                    printf("]%s %3d%%  (%d/%d)  %s/%s  %s/s\033[K", reset, pct, i + 1, count, cur_s, tot_s, rate_s);
-                } else {
-                    printf("\r  %s\xe2\x86\x93%s (%d/%d) %s  %s  %s/s\033[K", purple, reset, i + 1, count, base, cur_s, rate_s);
-                }
-                fflush(stdout);
-            }
-            struct timespec ts = {0, 150000000L};
-            nanosleep(&ts, NULL);
-        }
-        if (w < 0) return FLUX_ERR_GENERAL;
-
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            if (tty) printf("\r\033[K");
-            // one flaky/dead mirror shouldn't cost every other package in the batch its own
-            // download - each package's own install step re-attempts its fetch anyway if the
-            // file isn't already sitting here (see alpine_apk_download), so this is never the
-            // last chance to get it; just note it and move on to the rest of the batch
-            flux_warn("failed to download %s, will retry during install", base);
-            remove(items[i].dest); // half a file must not pass for a fetched one
-            any_failed = 1;
-            continue;
-        }
-
-        struct stat fst;
-        done_bytes += (stat(items[i].dest, &fst) == 0) ? (long)fst.st_size : (totals[i] > 0 ? totals[i] : 0);
-    }
-    if (tty) printf("\r\033[K");
-    return any_failed ? FLUX_ERR_NETWORK : FLUX_ERR_NONE;
-}
-
-// count-based progress bar for the install phase (no byte stream to sample, just discrete
-// per-package completions) - visually matches flux_download_batch's bar
-static int g_bp_total = 0;
-static int g_bp_index = 0;
-
-void flux_batch_progress_begin(int total) {
-    g_bp_total = total;
-    g_bp_index = 0;
-}
-
-void flux_batch_progress_advance(const char *name) {
-    g_bp_index++;
-    if (!isatty(STDOUT_FILENO)) {
-        printf("  (%d/%d) %s\n", g_bp_index, g_bp_total, name);
-        fflush(stdout);
-        return;
-    }
-    const char *purple = flux_colors_enabled() ? "\033[38;2;170;0;255m" : "";
-    const char *reset = flux_colors_enabled() ? "\033[0m" : "";
-    const int bar_w = 30;
-    int pct = g_bp_total > 0 ? (g_bp_index * 100) / g_bp_total : 100;
-    int filled = pct * bar_w / 100;
-    printf("\r  %s[", purple);
-    for (int b = 0; b < bar_w; b++)
-        fputs(b < filled ? "\xe2\x96\x88" : "\xe2\x96\x91", stdout); // █ / ░
-    printf("]%s %3d%%  (%d/%d)  %s\033[K", reset, pct, g_bp_index, g_bp_total, name);
-    fflush(stdout);
-}
-
-void flux_batch_progress_end(void) {
-    if (isatty(STDOUT_FILENO)) printf("\r\033[K");
 }
 
 #define FLUX_HELD_PATH "/var/lib/flux/held"

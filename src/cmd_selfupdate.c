@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include "../include/flux.h"
 #include "../include/util.h"
+#include "../include/ui.h"
 
 static const char *strip_v(const char *tag) {
     return (tag[0] == 'v' || tag[0] == 'V') ? tag + 1 : tag;
@@ -93,6 +94,8 @@ int flux_self_update(int argc, char **argv, const char *usage) {
 
     flux_action("Updating flux %s -> %s", FLUX_VERSION, version);
 
+    flux_ui_begin("self-update");
+    flux_ui_phase("fetching the source", 0);
     const char *scratch = FLUX_BUILD_DIR "/selfupdate";
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
@@ -103,9 +106,11 @@ int flux_self_update(int argc, char **argv, const char *usage) {
         tag, FLUX_REPO_URL, scratch);
     if (system(cmd) != 0) {
         flux_err("failed to fetch flux source");
+        flux_ui_end_failed(0);
         return FLUX_ERR_NETWORK;
     }
 
+    flux_ui_phase("building", 1);
     flux_step("building...");
     if (need_explicit_includes)
         snprintf(cmd, sizeof(cmd), "cd \"%s\" && make CFLAGS=\"-Wall -Wextra -pedantic -std=c11 -I/usr/include\"", scratch);
@@ -113,10 +118,13 @@ int flux_self_update(int argc, char **argv, const char *usage) {
         snprintf(cmd, sizeof(cmd), "cd \"%s\" && make", scratch);
     if (system(cmd) != 0) {
         flux_err("build failed");
+        flux_ui_end_failed(0);
         snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", scratch);
         system(cmd);
         return FLUX_ERR_BUILD;
     }
+
+    flux_ui_end();
 
     char new_bin[FLUX_MAX_PATH_LEN];
     snprintf(new_bin, sizeof(new_bin), "%s/build/flux", scratch);

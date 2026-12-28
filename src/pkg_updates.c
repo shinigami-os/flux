@@ -7,6 +7,14 @@
 #include "../include/util.h"
 #include "../include/parser.h"
 #include "../include/alpine.h"
+#include "../include/ui.h"
+
+static void print_found(const char *title, const flux_table_row_t *rows, int count) {
+    int live = flux_ui_pause();
+    printf("\n");
+    flux_print_table(title, rows, count);
+    if (live) flux_ui_resume();
+}
 
 static int get_git_head(const char *repo_path, char *out, size_t outlen) {
     char cmd[FLUX_MAX_PATH_LEN + 32];
@@ -93,8 +101,7 @@ static void collect_rebuilds(const flux_config_t *config, const alpine_repos_t *
     if (rows_count > 0) {
         char title[64];
         snprintf(title, sizeof(title), "%d rebuild%s needed", rows_count, rows_count == 1 ? "" : "s");
-        printf("\n");
-        flux_print_table(title, rows, rows_count);
+        print_found(title, rows, rows_count);
     }
 }
 
@@ -129,8 +136,7 @@ static int collect_kotodama_updates(const flux_config_t *config, char outdated[]
     if (*count > 0) {
         char title[64];
         snprintf(title, sizeof(title), "%d update%s available", *count, *count == 1 ? "" : "s");
-        printf("\n");
-        flux_print_table(title, rows, *count);
+        print_found(title, rows, *count);
     }
     return FLUX_ERR_NONE;
 }
@@ -164,8 +170,7 @@ static void collect_alpine_updates(const alpine_repos_t *repos, char outdated[][
     if (rows_count > 0) {
         char title[64];
         snprintf(title, sizeof(title), "%d Alpine update%s available", rows_count, rows_count == 1 ? "" : "s");
-        printf("\n");
-        flux_print_table(title, rows, rows_count);
+        print_found(title, rows, rows_count);
     }
 }
 
@@ -217,8 +222,7 @@ static void collect_floating_git_updates(const flux_config_t *config,
     if (rows_count > 0) {
         char title[64];
         snprintf(title, sizeof(title), "%d rolling update%s available", rows_count, rows_count == 1 ? "" : "s");
-        printf("\n");
-        flux_print_table(title, rows, rows_count);
+        print_found(title, rows, rows_count);
     }
 }
 
@@ -281,8 +285,7 @@ static void collect_missing_deps(const flux_config_t *config, const alpine_repos
     if (rows_count > 0) {
         char title[64];
         snprintf(title, sizeof(title), "%d missing dependenc%s", rows_count, rows_count == 1 ? "y" : "ies");
-        printf("\n");
-        flux_print_table(title, rows, rows_count);
+        print_found(title, rows, rows_count);
     }
 }
 
@@ -351,6 +354,7 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     *count = 0;
     g_found_count = 0;
 
+    flux_ui_phase("looking for new recipes", 0);
     char old_head[64] = {0};
     int have_old_head = 0;
     if (flux_sync_recipe_repo(config, old_head, sizeof(old_head), &have_old_head) != FLUX_ERR_NONE)
@@ -362,6 +366,7 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     alpine_repos_t alpine_repos;
     int have_alpine_repos = 0;
     if (alpine_arch_from_target(config->package_target, arch, sizeof(arch)) == FLUX_ERR_NONE) {
+        flux_ui_phase("fetching the Alpine index", 0);
         flux_step("syncing Alpine package index...");
         if (alpine_repos_sync(config, arch, &alpine_repos) == FLUX_ERR_NONE) {
             have_alpine_repos = 1;
@@ -372,6 +377,7 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
         }
     }
 
+    flux_ui_phase("asking the rolling sources", 0);
     flux_step("checking rolling git sources...");
     collect_floating_git_updates(config, outdated, max, count);
     collect_rebuilds(config, have_alpine_repos ? &alpine_repos : NULL, outdated, max, count);
@@ -382,8 +388,11 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     char held[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
     int held_count = 0;
     flux_held_list(held, FLUX_MAX_INSTALL_QUEUE, &held_count);
+    int live = held_count > 0 && flux_ui_pause();
     for (int i = 0; i < held_count; i++)
         flux_step("%s is held: not checked ('sudo flux unhold %s' to let flux update it)", held[i], held[i]);
+
+    if (live) flux_ui_resume();
 
     // what 'flux upgrade' installs, without checking again
     FILE *f = fopen(FLUX_UPDATES_PATH ".new", "w");

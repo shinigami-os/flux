@@ -13,6 +13,7 @@
 #include "../include/alpine.h"
 #include "../include/sha256.h"
 #include "../include/history.h"
+#include "../include/ui.h"
 
 static int g_auto_installed = 0;
 static int g_yes = 0;
@@ -28,6 +29,7 @@ static int g_skip_deps = 0;
 static int g_verbose = 0;
 static int g_keep_reasons = 0; // see flux_install_keep_reasons()
 static int g_keep_build_deps = 0;
+static int g_scripts_ok = 0; // "a" to the question about a package's scripts: yes to all of them
 // set right before installing a resolved queue, so try_alpine_install() reuses the index that walk already loaded instead of refetching it per package
 static alpine_repos_t *g_active_repos = NULL;
 // the batch being installed, and how far it is
@@ -133,7 +135,7 @@ static int fetch_source(const char *url, const char *dest) {
 
 static int verify_sha256(const char *path, const char *expected) {
     if (strcmp(expected, "SKIP") == 0 || strlen(expected) == 0) {
-        flux_warn("sha256 check skipped");
+        flux_note("sha256 check skipped");
         return 0;
     }
 
@@ -418,23 +420,21 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
     int has_install_hook = (strlen(recipe.hook_install) != 0);
     int pure_meta = !has_source && !has_install_hook;
 
-    int needs_build_deps = 0;
+    int needs_build_deps = 0, cached = 0;
+    long cached_size = 0;
     if (pure_meta) {
         needs_build_deps = 0;
     } else if (!has_source) {
         needs_build_deps = 1;
     } else {
         char cache_key[256];
-        char cache_path[FLUX_MAX_PATH_LEN];
         memset(cache_key, 0, sizeof(cache_key));
         // flux install is always a native operation (cross builds only happen via the separate
         // `flux build --cross` path) - passing NULL here keeps the key stable across machines and
         // across gcc updates, instead of baking in gcc -dumpmachine's own build-specific triplet
-        if (flux_recipe_cache_key(&recipe, repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE) {
-            needs_build_deps = (flux_cache_lookup(cache_key, cache_path, sizeof(cache_path)) != FLUX_ERR_NONE);
-        } else {
-            needs_build_deps = 1;
-        }
+        cached = flux_recipe_cache_key(&recipe, repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE &&
+                 flux_cache_has(cache_key, &cached_size);
+        needs_build_deps = !cached;
     }
 
     char (*lists[3])[FLUX_MAX_NAME_LEN] = { recipe.rdeps, NULL, recipe.rebuild_on };
@@ -460,6 +460,8 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
         strncpy(queue->pkgs[queue->count].name, pkg, FLUX_MAX_NAME_LEN - 1);
         strncpy(queue->pkgs[queue->count].version, recipe.version, FLUX_MAX_VERSION_LEN - 1);
         queue->pkgs[queue->count].source = 'K';
+        queue->pkgs[queue->count].size = cached_size;
+        queue->pkgs[queue->count].cached = cached;
         queue->count++;
     }
     mark_queue_runtime(ctx, queue, pkg);
@@ -590,6 +592,26 @@ static int find_superseded(const alpine_repos_t *repos, const alpine_pkg_t *inco
     free(cache);
     free(installed);
     return err;
+}
+
+static int ask_scripts(const char *name, char bodies[ALPINE_TRIGGER_COUNT][FLUX_MAX_HOOK_LEN]) {
+    int live = flux_ui_pause();
+    for (;;) {
+        if (live) printf("%s%s%s runs its own scripts as root. Run them? [y/N, v shows them, a yes to all] ",
+                         flux_color(FLUX_BRIGHT), name, flux_color(FLUX_RESET));
+        else printf("Run these scripts? [y/N] ");
+        fflush(stdout);
+        char answer[8] = {0};
+        if (!fgets(answer, sizeof(answer), stdin)) answer[0] = 'n';
+        if (live && (answer[0] == 'v' || answer[0] == 'V')) {
+            for (int i = 0; i < ALPINE_TRIGGER_COUNT; i++)
+                if (bodies[i][0]) printf("\n%s%s%s\n%s\n", flux_color(FLUX_ACCENT), alpine_trigger_script_name(i), flux_color(FLUX_RESET), bodies[i]);
+            continue;
+        }
+        if (live) flux_ui_resume();
+        if (live && (answer[0] == 'a' || answer[0] == 'A')) g_scripts_ok = 1;
+        return g_scripts_ok || answer[0] == 'y' || answer[0] == 'Y';
+    }
 }
 
 // installs one resolved Alpine package name: no kotodama recipe, so no cache/build/hook machinery
@@ -759,20 +781,14 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
         for (int i = 0; i < ALPINE_TRIGGER_COUNT; i++)
             alpine_read_trigger_script(control_extract_dir, alpine_trigger_script_name(i), trigger_bodies[i], FLUX_MAX_HOOK_LEN);
 
-        flux_warn("%s ships scripts that will run as root on install:", found.name);
+        flux_note("%s ships scripts that will run as root on install:", found.name);
         for (int i = 0; i < ALPINE_TRIGGER_COUNT; i++) {
             if (trigger_bodies[i][0] == '\0') continue;
             printf("\n--- %s ---\n%s\n", alpine_trigger_script_name(i), trigger_bodies[i]);
         }
 
-        if (g_yes) {
-            triggers_approved = 1;
-        } else {
-            printf("Run these scripts? [y/N] ");
-            fflush(stdout);
-            char answer[8] = {0};
-            triggers_approved = fgets(answer, sizeof(answer), stdin) && (answer[0] == 'y' || answer[0] == 'Y');
-        }
+        if (g_yes || g_scripts_ok) triggers_approved = 1;
+        else triggers_approved = ask_scripts(found.name, trigger_bodies);
 
         if (!triggers_approved) {
             flux_err("declined to run %s's install scripts, aborting install", found.name);
@@ -1262,13 +1278,57 @@ int flux_install(int argc, char **argv, const char *usage) {
     return FLUX_ERR_NONE;
 }
 
+// what the end of a batch says about a package that did not make it; from/to: its part of the log
+typedef struct {
+    const char *name;
+    int dependency, err;
+    char reason[256];
+    long from, to;
+} failure_t;
+
+static void note_failure(failure_t *f) {
+    f->to = flux_ui_log_position();
+    snprintf(f->reason, sizeof(f->reason), "%s", flux_ui_last_error());
+    // "less: failed to extract", not "less: failed to extract less"
+    size_t said = strlen(f->reason), name = strlen(f->name);
+    if (said > name + 1 && f->reason[said - name - 1] == ' ' && strcmp(f->reason + said - name, f->name) == 0)
+        f->reason[said - name - 1] = '\0';
+    if (!flux_ui_on() || !f->reason[0]) return;
+    char text[400];
+    snprintf(text, sizeof(text), "%s: %s", f->name, f->reason);
+    flux_ui_item_failed();
+    flux_ui_say(FLUX_RED, "\xe2\x9c\x97", text);
+}
+
+static void print_failures(const failure_t *failures, int count) {
+    if (count == 0) return;
+    const char *muted = flux_color(FLUX_MUTED), *reset = flux_color(FLUX_RESET);
+    for (int i = 0; i < count; i++) {
+        printf("\n%s\xe2\x9c\x97%s %s%s%s%s  %s\n", flux_color(FLUX_RED), reset, flux_color(FLUX_BRIGHT), failures[i].name, reset,
+               failures[i].dependency ? " (dependency)" : "", failures[i].reason);
+        if (i < 5) flux_ui_print_excerpt(failures[i].from, failures[i].to, 3);
+    }
+    printf("\n  %slog%s    %s\n", muted, reset, flux_ui_log_path());
+    if (g_keep_reasons) return; // 'flux upgrade' says how to try again
+    printf("  %sretry%s  sudo flux install", muted, reset);
+    for (int i = 0; i < count; i++) printf(" %s", failures[i].name);
+    printf("\n");
+}
+
+// fonts, icons, menus: silent and slow enough to look stuck when it only happened as flux exits
+static void finish_triggers(void) {
+    flux_ui_phase("updating the fonts, icons and menus", 0);
+    flux_run_triggers();
+}
+
 // resolves one or more top-level package names into a single queue, confirms
-// once (a readable grid past one entry), downloads everything behind one
-// global bar, then installs each queue member in dependency order behind a
-// second global bar - each install is still a recursive single-package call
-// (g_skip_deps = 1, since resolution/confirmation already happened above)
-static int run_install(int argc, char **argv, const char *usage, flux_config_t *config) {
-    (void)usage;
+// once (a readable grid past one entry), downloads everything at once, then
+// installs each queue member in dependency order - each install is still a
+// recursive single-package call (g_skip_deps = 1, since
+// resolution/confirmation already happened above)
+static int install_queue(int argc, char **argv, flux_config_t *config) {
+    double started = flux_now_seconds();
+    flux_ui_phase("working out what is needed", 0);
 
     flux_install_queue_t queue;
     memset(&queue, 0, sizeof(queue));
@@ -1312,9 +1372,24 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         g_skip_deps = 1;
         g_auto_installed = !is_requested_root(&ctx, queue.pkgs[0].name) || only_a_dependency(queue.pkgs[0].name);
         char *one_argv[] = { queue.pkgs[0].name };
+        failure_t failure = {.name = queue.pkgs[0].name, .dependency = g_auto_installed, .from = flux_ui_log_position()};
+        int live = flux_ui_on();
+        flux_ui_keep_log();
+        flux_ui_phase("installing", 1);
+        flux_ui_item(queue.pkgs[0].name, queue.pkgs[0].version);
         int err = flux_install(1, one_argv, "flux install <pkg>");
         g_skip_deps = 0;
         g_auto_installed = 0;
+        if (live) {
+            if (err == FLUX_ERR_NONE) finish_triggers();
+            note_failure(&failure);
+            char said[256], took[32];
+            snprintf(said, sizeof(said), "%s", flux_ui_last_ok());
+            flux_format_seconds(flux_now_seconds() - started, took, sizeof(took));
+            flux_ui_end();
+            if (err == FLUX_ERR_NONE) flux_ok("%s in %s", said, took);
+            else print_failures(&failure, 1);
+        }
         alpine_repos_free(&ctx.repos);
         return err;
     }
@@ -1332,7 +1407,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
 
     flux_grid_item_t rows[FLUX_MAX_INSTALL_QUEUE];
     long total_download_bytes = 0;
-    int unknown_size_count = 0;
+    int built_count = 0;
     for (int i = 0; i < queue.count; i++) {
         strncpy(rows[i].col1, queue.pkgs[i].name, FLUX_MAX_NAME_LEN - 1);
 
@@ -1346,12 +1421,13 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
             continue;
         }
 
-        unknown_size_count++;
+        total_download_bytes += queue.pkgs[i].size;
         char kp[FLUX_MAX_PATH_LEN * 2 + 16];
         snprintf(kp, sizeof(kp), "%s/%s/kotodama", config->local_repo_path, queue.pkgs[i].name);
         flux_recipe_t r;
         memset(&r, 0, sizeof(r));
         parse_kotodama(&r, kp);
+        built_count += !queue.pkgs[i].cached && (r.url[0] || r.hook_install[0]);
 
         // a rolling recipe has no version of its own: the commit the last check found, else "latest"
         char next[FLUX_MAX_VERSION_LEN];
@@ -1371,16 +1447,16 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
     snprintf(title, sizeof(title), "%d package%s will be installed",
              queue.count, queue.count == 1 ? "" : "s");
     char footer[160];
-    if (unknown_size_count > 0)
-        snprintf(footer, sizeof(footer), "%.1fMB to download (+%d built from source)",
-                 total_download_bytes / 1024.0 / 1024.0, unknown_size_count);
-    else
-        snprintf(footer, sizeof(footer), "%.1fMB to download", total_download_bytes / 1024.0 / 1024.0);
+    char bytes[32];
+    flux_format_bytes((double)total_download_bytes, bytes, sizeof(bytes));
+    if (built_count > 0) snprintf(footer, sizeof(footer), "%s to download (+%d built from source)", bytes, built_count);
+    else snprintf(footer, sizeof(footer), "%s to download", bytes);
     if (build_only_count > 0) {
         size_t used = strlen(footer);
         snprintf(footer + used, sizeof(footer) - used, ", %d build-only removed afterwards", build_only_count);
     }
 
+    int live = flux_ui_pause();
     printf("\n");
     flux_print_grid(title, rows, queue.count, footer);
     printf("\nProceed? [Y/n] ");
@@ -1398,15 +1474,16 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         }
     }
     printf("\n");
+    if (live) flux_ui_resume();
+    flux_ui_keep_log();
 
-    // download phase: kira-* plain-tarball sources and Alpine .apk fetches
-    // share one global bar - alpine_apk_download()/the kira-* tarball check
+    // download phase: kira-* plain-tarball sources and Alpine .apk fetches together - alpine_apk_download()/the kira-* tarball check
     // in flux_install() both recognize an already-fetched file and skip re-downloading it
     //
     // heap, not stack: at 520 bytes/entry this is by far the largest of run_install's several
     // FLUX_MAX_INSTALL_QUEUE-sized arrays - the others stay on the stack, this one alone is
     // worth moving given how much it multiplies out to
-    flux_download_item_t *downloads = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * sizeof(flux_download_item_t));
+    flux_download_item_t *downloads = calloc(FLUX_MAX_INSTALL_QUEUE, sizeof(flux_download_item_t));
     if (!downloads) {
         flux_err("out of memory");
         alpine_repos_free(&ctx.repos);
@@ -1441,21 +1518,29 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         int is_git = (has_source && strncmp(r.url, "git+", 4) == 0);
         if (!has_source || is_git) continue;
 
-        char cache_key[256];
-        char cache_path[FLUX_MAX_PATH_LEN];
-        memset(cache_key, 0, sizeof(cache_key));
-        if (flux_recipe_cache_key(&r, &ctx.repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE &&
-            flux_cache_lookup(cache_key, cache_path, sizeof(cache_path)) == FLUX_ERR_NONE) {
-            continue; // cached already, nothing to fetch
+        if (queue.pkgs[i].cached) {
+            char cache_key[256], path[FLUX_MAX_PATH_LEN], url[FLUX_MAX_URL_LEN];
+            memset(cache_key, 0, sizeof(cache_key));
+            if (download_count + 2 <= FLUX_MAX_INSTALL_QUEUE &&
+                flux_recipe_cache_key(&r, &ctx.repos, NULL, cache_key, sizeof(cache_key)) == FLUX_ERR_NONE &&
+                flux_cache_lookup_local(cache_key, path, sizeof(path)) != FLUX_ERR_NONE &&
+                flux_cache_url(cache_key, url, sizeof(url)) == FLUX_ERR_NONE) {
+                flux_cache_items(cache_key, url, queue.pkgs[i].size, &downloads[download_count]);
+                download_count += 2;
+            }
+            continue;
         }
 
         const char *url_basename = strrchr(r.url, '/');
         url_basename = url_basename ? url_basename + 1 : r.url;
-        strncpy(downloads[download_count].url, r.url, FLUX_MAX_URL_LEN - 1);
-        snprintf(downloads[download_count].dest, sizeof(downloads[download_count].dest),
-                 FLUX_BUILD_DIR "/%s", url_basename);
-        downloads[download_count].known_size = 0;
-        download_count++;
+        flux_download_item_t *item = &downloads[download_count];
+        strncpy(item->url, r.url, FLUX_MAX_URL_LEN - 1);
+        snprintf(item->dest, sizeof(item->dest), FLUX_BUILD_DIR "/%s", url_basename);
+        item->known_size = 0;
+        // several recipes can share one source (Android's build-tools): two downloads at once would write the same file
+        int shared = 0;
+        for (int j = 0; j < download_count && !shared; j++) shared = strcmp(downloads[j].dest, item->dest) == 0;
+        download_count += !shared;
     }
 
     if (download_count > 0) {
@@ -1469,22 +1554,26 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         // isn't already there (see alpine_apk_download); only a package that fails *that*
         // retry too actually fails, same as any other individual install failure
         flux_download_batch(downloads, download_count);
+        // a cached package without its signature is no use: its own install step then gets both again
+        for (int i = 1; i < download_count; i++) {
+            size_t n = strlen(downloads[i].dest);
+            if (n > 8 && strcmp(downloads[i].dest + n - 8, ".minisig") == 0 && access(downloads[i].dest, F_OK) != 0)
+                remove(downloads[i - 1].dest);
+        }
     }
 
-    // install phase: quiet unless -v, one shared progress bar in place of
-    // each package's own fetch/verify/extract/install lines
-    int quiet = !g_verbose;
+    // install phase: each package's own fetch/verify/extract/install lines go to the log, or without a live area are
+    // left out unless -v
+    int quiet = !g_verbose && !live;
     if (quiet) flux_set_quiet(1);
-    flux_batch_progress_begin(queue.count);
+    flux_ui_phase("installing", queue.count);
 
     int saved_force = g_force;
     // one bad package (a dead mirror, a build that doesn't compile on this machine, whatever)
     // used to abort every package queued after it, including ones with nothing to do with the
     // failure - each is now attempted regardless, and everything that didn't make it is reported
     // together at the end instead of stopping the batch at the first name that fails
-    char failed_names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
-    int failed_root_err[FLUX_MAX_INSTALL_QUEUE];
-    int failed_is_root[FLUX_MAX_INSTALL_QUEUE];
+    static failure_t failures[FLUX_MAX_INSTALL_QUEUE];
     int failed_count = 0;
     int installed_count = 0;
     unsigned char installed_ok[FLUX_MAX_INSTALL_QUEUE];
@@ -1496,7 +1585,13 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         for (int j = 0; j < argc; j++) {
             if (strcmp(argv[j], queue.pkgs[i].name) == 0) { is_root = 1; break; }
         }
-        flux_batch_progress_advance(queue.pkgs[i].name);
+        failure_t *f = &failures[failed_count];
+        *f = (failure_t){.name = queue.pkgs[i].name, .dependency = !is_root, .from = flux_ui_log_position()};
+        flux_ui_item(queue.pkgs[i].name, rows[i].col2);
+        if (!live) {
+            printf("  (%d/%d) %s\n", i + 1, queue.count, queue.pkgs[i].name);
+            fflush(stdout);
+        }
         g_queue_at = i;
         g_auto_installed = !is_root || only_a_dependency(queue.pkgs[i].name);
         g_force = is_root ? saved_force : 0; // deps are never force-reinstalled, only roots are - same rule as the single-package path
@@ -1505,18 +1600,15 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         int err = flux_install(1, one_argv, "flux install <pkg>");
         g_skip_deps = 0;
         if (err != FLUX_ERR_NONE) {
-            if (failed_count < FLUX_MAX_INSTALL_QUEUE) {
-                strncpy(failed_names[failed_count], queue.pkgs[i].name, FLUX_MAX_NAME_LEN - 1);
-                failed_root_err[failed_count] = err;
-                failed_is_root[failed_count] = is_root;
-                failed_count++;
-            }
+            f->err = err;
+            note_failure(f);
+            failed_count++;
         } else {
             installed_count++;
             installed_ok[i] = 1;
         }
     }
-    flux_batch_progress_end();
+    flux_ui_keep_line();
     if (quiet) flux_set_quiet(0);
 
     if (failed_count == 0) {
@@ -1525,7 +1617,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         flux_ok("%d/%d packages installed", installed_count, queue.count);
         flux_err("failed to install:");
         for (int i = 0; i < failed_count; i++)
-            printf("  %s%s\n", failed_names[i], failed_is_root[i] ? "" : " (dependency)");
+            printf("  %s%s\n", failures[i].name, failures[i].dependency ? " (dependency)" : "");
     }
 
     if (build_only_count > 0) {
@@ -1536,6 +1628,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
                       build_only_count, build_only_count == 1 ? "" : "s", build_only_count == 1 ? "it" : "them");
         } else {
             flux_action("Removing %d build-only package%s", build_only_count, build_only_count == 1 ? "" : "s");
+            flux_ui_phase("removing what was only needed to build", 0);
             for (int i = 0; i < queue.count; i++) {
                 if (!build_only[i] || !installed_ok[i]) continue;
                 if (flux_db_remove(queue.pkgs[i].name) == FLUX_ERR_NONE)
@@ -1546,9 +1639,22 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         }
     }
 
+    if (live) {
+        finish_triggers();
+        char took[32];
+        flux_ui_end();
+        flux_format_seconds(flux_now_seconds() - started, took, sizeof(took));
+        if (failed_count == 0) flux_ok("%d packages installed in %s", queue.count, took);
+        else if (installed_count > 0) flux_ok("%d of %d packages installed in %s", installed_count, queue.count, took);
+        print_failures(failures, failed_count);
+        if (failed_count > 0 && build_only_count > 0)
+            flux_step("%d build-only package%s kept, 'flux autoremove' removes %s",
+                      build_only_count, build_only_count == 1 ? "" : "s", build_only_count == 1 ? "it" : "them");
+    }
+
     int overall_err = FLUX_ERR_NONE;
     for (int i = 0; i < failed_count; i++) {
-        if (failed_is_root[i]) { overall_err = failed_root_err[i]; break; } // a root's own failure is the most specific error to surface
+        if (!failures[i].dependency) { overall_err = failures[i].err; break; } // a root's own failure is the most specific error to surface
         if (overall_err == FLUX_ERR_NONE) overall_err = FLUX_ERR_DEPENDENCY;
     }
 
@@ -1559,4 +1665,12 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
     free(downloads);
     alpine_repos_free(&ctx.repos);
     return overall_err;
+}
+
+static int run_install(int argc, char **argv, const char *usage, flux_config_t *config) {
+    (void)usage;
+    if (!g_verbose) flux_ui_begin(g_keep_reasons ? "upgrade" : "install");
+    int err = install_queue(argc, argv, config);
+    flux_ui_end();
+    return err;
 }
