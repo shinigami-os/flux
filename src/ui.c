@@ -154,7 +154,7 @@ static void put_line(frame_t *f, double done, int width) {
         if (lit && !ui.transfer && ui.total > 0)
             for (int k = i * ui.total / width; k <= ((i + 1) * ui.total - 1) / width && k < FLUX_MAX_INSTALL_QUEUE; k++)
                 red |= ui.failed[k];
-        const char *want = red ? C(FLUX_RED) : lit || halfway ? C(FLUX_ACCENT) : C(FLUX_GREY);
+        const char *want = red ? C(flux_line_red()) : lit || halfway ? C(FLUX_ACCENT) : C(FLUX_GREY);
         if (want != color) { put_raw(f, want); color = want; }
         put_raw(f, lit ? thick : halfway ? half : thin);
     }
@@ -363,7 +363,7 @@ static void put_work(frame_t *f) {
     next_line(f);
 
     put_spaces(f, 2);
-    put(f, C(FLUX_MUTED), ui.what, 0);
+    put(f, C(FLUX_MUTED), flux_stopped() ? "stopping" : ui.what, 0);
     if (ui.total > 1) {
         snprintf(text, sizeof(text), "  %d of %d", ui.at, ui.total);
         put(f, C(FLUX_TEXT), text, 0);
@@ -421,6 +421,16 @@ static void *draw_forever(void *arg) {
 }
 
 // --- taking and giving back the terminal --------------------------------------------------------------------------
+
+// signals are for the main thread: a batch counts on its waits being interrupted by them
+static int start_drawing(void) {
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    int err = pthread_create(&g_thread, NULL, draw_forever, NULL);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return err;
+}
 
 static const char CLEAR[] = "\r\033[J\033[?25h";
 
@@ -481,6 +491,7 @@ int flux_ui_begin(const char *command) {
     ui.transfer = 0;
     ui.last_ok[0] = ui.last_error[0] = '\0';
     flux_ui_phase("", 0);
+    flux_accent(); // read now, not by the drawing thread
 
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGINT, &sa, &ui.old_int);
@@ -491,7 +502,7 @@ int flux_ui_begin(const char *command) {
 
     ui.open = 1;
     take_terminal();
-    if (pthread_create(&g_thread, NULL, draw_forever, NULL) != 0) {
+    if (start_drawing() != 0) {
         ui.open = 0;
         give_terminal_back();
         return 0;
@@ -626,7 +637,7 @@ void flux_ui_transfer_end(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void flux_ui_keep_line(void) {
+void flux_ui_keep_line(double done) {
     if (!ui.live) return;
     static frame_t f;
     int height;
@@ -635,7 +646,7 @@ void flux_ui_keep_line(void) {
     f.col = 0;
     term_size(&f.width, &height);
     put_raw(&f, "\r\033[J");
-    put_line(&f, 1, f.width);
+    put_line(&f, done, f.width);
     put_raw(&f, "\r\n");
     write_term(f.text, f.len);
     pthread_mutex_unlock(&g_lock);

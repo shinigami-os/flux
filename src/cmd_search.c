@@ -20,7 +20,7 @@ static void print_header(int *header_printed) {
 
 static void print_result(const char *name, const char *source, const char *description, int *header_printed) {
     print_header(header_printed);
-    if (flux_colors_enabled()) printf(FLUX_ACCENT "%-24s" FLUX_RESET " %-9s  %s\n", name, source, description);
+    if (flux_colors_enabled()) printf("%s%-24s" FLUX_RESET " %-9s  %s\n", FLUX_ACCENT, name, source, description);
     else printf("%-24s %-9s  %s\n", name, source, description);
 }
 

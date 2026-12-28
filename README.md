@@ -10,7 +10,7 @@ flux is a minimal package manager written in C: a single static binary that buil
 - **Reproducible builds.** Same recipe + same source = identical output.
 - **Binary cache.** Skip compilation when a valid signed binary exists locally or on the remote cache server.
 - **Dependency-minimal.** Build deps are only pulled in for a package that actually needs to compile from source. A package with a cache hit, or a meta-package, never drags its build toolchain along, and a build-only dependency that was not on the system before is removed again once the install is done.
-- **Transparent.** On a terminal, flux draws a live area: one line whose accent part is how far the work is, what is being downloaded (several files at once) or installed, and the last thing the work itself said. All the output of builds, scripts and tools goes to a log in `/var/log/flux` (the last 20 are kept), and a failure shows its reason, the end of that output, the log and the command to try again. `-v` prints every step instead. Without a terminal it prints plain lines, and `NO_COLOR` is respected.
+- **Transparent.** On a terminal, flux draws a live area: one line whose accent part is how far the work is, what is being downloaded (several files at once) or installed, and the last thing the work itself said. All the output of builds, scripts and tools goes to a log in `/var/log/flux` (the last 20 are kept), and a failure shows its reason, the end of that output, the log and the command to try again. Ctrl-C stops the work: the package being built or downloaded is dropped, one whose files are being copied is finished first, and the packages already installed stay. After an update, one line names the running programs that still use the old version. The accent is the one chosen in The Line. `-v` prints every step instead. Without a terminal it prints plain lines, and `NO_COLOR` is respected.
 - **Scriptable.** Exit codes are stable and documented. flux works in shell scripts and CI pipelines.
 - **No linked dependencies.** flux links only against libc - no libcurl, libarchive, or libssl. It shells out to `curl`, `tar`, `gzip`, `git`, `openssl`, `sha256sum`, and `minisign` for anything download/archive/crypto-shaped instead, the same way any of these would be invoked from a shell script, just from C. All of these already ship with Kira.
 - **Cross-compile aware.** `flux build --cross` builds against a configured cross sysroot instead of the host.
@@ -64,7 +64,7 @@ A few refusals are load-bearing, not incidental:
 - **Provenance conflicts.** If an Alpine package would be installed under a name already tracked from a *different* source (kotodama's own `musl` vs Alpine's `musl`, for example), flux refuses rather than silently overwrite it. `-f` overrides this, with a loud warning even then.
 - **File conflicts.** Before copying a package's files onto `/`, flux checks every path against the other installed packages' own file lists. A collision aborts the install, naming both packages and the path. A `kira-*` package and an Alpine one never collide: the first exists to stand in for the second. `-f` lets a `kira-*` package take the file over.
 - **kira-base is never touched.** `musl` and `busybox` (kira-base's own bootstrap layer) are treated as always-satisfied dependencies and never queued for install, no matter what pulls them in.
-- **Post-install triggers are shown before they run.** An Alpine package with a `.pre-install`/`.post-install`/`.trigger` script prints the script body and asks for explicit confirmation before executing it as root - this is third-party code, unlike a kotodama recipe's own `%post-install`.
+- **Post-install triggers never run unasked.** An Alpine package with a `.pre-install`/`.post-install`/`.trigger` script asks for explicit confirmation before executing it as root - this is third-party code, unlike a kotodama recipe's own `%post-install`. When several packages have one, flux asks once for all of them, after the downloads and before anything is installed: `v` shows the scripts, `e` asks for each package, and no installs nothing.
 
 ## kotodama recipe format
 
@@ -201,6 +201,7 @@ Compiler flags: `-Wall -Wextra -pedantic -std=c11`
 | 9 | `FLUX_ERR_CONTAINER` | Reserved, currently unused |
 | 10 | `FLUX_ERR_SOURCE` | Invalid or unavailable source |
 | 11 | `FLUX_ERR_KOTODAMA` | Malformed recipe file |
+| 130 | `FLUX_ERR_STOPPED` | Stopped by Ctrl-C |
 
 Exit codes are stable. They will not be renumbered.
 

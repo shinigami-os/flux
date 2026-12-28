@@ -69,7 +69,7 @@ int alpine_gzip_find_members(const char *path, long *offsets, int max_offsets, i
         long len = candidates[i] - start;
         char testcmd[600];
         snprintf(testcmd, sizeof(testcmd), "tail -c +%ld \"%s\" | head -c %ld | gzip -t 2>/dev/null", start + 1, path, len);
-        if (system(testcmd) == 0) offsets[(*count)++] = candidates[i];
+        if (flux_system(testcmd) == 0) offsets[(*count)++] = candidates[i];
     }
     return FLUX_ERR_NONE;
 }
@@ -77,7 +77,7 @@ int alpine_gzip_find_members(const char *path, long *offsets, int max_offsets, i
 int alpine_gzip_extract_range(const char *path, long start, long len, const char *out_path) {
     char cmd[700];
     snprintf(cmd, sizeof(cmd), "tail -c +%ld \"%s\" | head -c %ld > \"%s\"", start + 1, path, len, out_path);
-    return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+    return flux_system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
 int alpine_apk_split_members(const char *apk_path, char *sig_path_out, char *control_path_out, char *data_path_out, size_t path_outlen) {
@@ -109,5 +109,5 @@ int alpine_apk_extract(const char *member_tar_gz_path, const char *destdir) {
     // 2>/dev/null: tar warns about Alpine's own APK-TOOLS.checksum.SHA1 pax
     // header on every file, harmless noise unrelated to extraction success
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar -xzf \"%s\" -C \"%s\" 2>/dev/null", destdir, destdir, member_tar_gz_path, destdir);
-    return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+    return flux_system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }

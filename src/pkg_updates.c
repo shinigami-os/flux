@@ -185,6 +185,7 @@ static void collect_floating_git_updates(const flux_config_t *config,
 
     flux_table_row_t rows[FLUX_MAX_INSTALL_QUEUE];
     int rows_count = 0;
+    flux_fetch_remote_heads(config);
 
     for (int i = 0; i < n && *count < max; i++) {
         flux_pkg_info_t info;

@@ -16,14 +16,14 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
     snprintf(rmcmd, sizeof(rmcmd), "rm -rf \"%s\"", sig_extract_dir);
     char cmd[700];
     snprintf(cmd, sizeof(cmd), "tar -xzf \"%s\" -C \"%s\" 2>/dev/null", sig_tar_gz_path, sig_extract_dir);
-    if (system(cmd) != 0) {
-        system(rmcmd);
+    if (flux_system(cmd) != 0) {
+        flux_system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
     DIR *d = opendir(sig_extract_dir);
     if (!d) {
-        system(rmcmd);
+        flux_system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
@@ -39,13 +39,13 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
 
     if (sig_filename[0] == '\0') {
         flux_err("signature member has no .SIGN.RSA.* entry");
-        system(rmcmd);
+        flux_system(rmcmd);
         return FLUX_ERR_CACHE;
     }
     // untrusted (an attacker-controlled archive entry name) until this check passes - never build a shell command from it before validating
     if (!alpine_name_is_safe(sig_filename)) {
         flux_err("signature filename has unsafe characters, refusing");
-        system(rmcmd);
+        flux_system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
@@ -58,16 +58,16 @@ int alpine_verify_signature(const char *data_tar_gz_path, const char *sig_tar_gz
     struct stat st;
     if (stat(key_path, &st) != 0) {
         flux_err("unknown Alpine signing key: %s", sig_filename + 10);
-        system(rmcmd);
+        flux_system(rmcmd);
         return FLUX_ERR_CACHE;
     }
 
     char verify_cmd[2048];
     snprintf(verify_cmd, sizeof(verify_cmd), "openssl dgst -sha1 -verify \"%s\" -signature \"%s\" \"%s\" >/dev/null 2>&1",
              key_path, sig_path, data_tar_gz_path);
-    int ok = (system(verify_cmd) == 0);
+    int ok = (flux_system(verify_cmd) == 0);
 
-    system(rmcmd);
+    flux_system(rmcmd);
 
     if (!ok) flux_err("signature verification failed");
     return ok ? FLUX_ERR_NONE : FLUX_ERR_CACHE;

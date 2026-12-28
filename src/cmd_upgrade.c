@@ -37,6 +37,10 @@ int flux_upgrade(int argc, char **argv, const char *usage) {
     // version moved on, -f is only for forcing a rebuild of a package already at the latest version
     flux_install_keep_reasons();
     int err = flux_install(n, install_argv, "flux install [-y] [-f] <pkg>");
+    if (err == FLUX_ERR_STOPPED) {
+        flux_step("'sudo flux upgrade' installs the rest");
+        return err;
+    }
     if (err != FLUX_ERR_NONE) {
         flux_err("failed to install one or more updates (run 'sudo flux upgrade' again to retry them)");
         return err;

@@ -16,10 +16,76 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pwd.h>
+#include <signal.h>
 #include <dirent.h>
 #include <elf.h>
 #include <limits.h>
 #include <stdarg.h>
+
+// --- Ctrl-C during a batch ----------------------------------------------------------------------------------------
+
+static volatile sig_atomic_t g_stop = 0;
+static int g_stop_ready = 0, g_stop_held = 0;
+static struct sigaction g_old_int;
+
+static void on_stop(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+void flux_stop_begin(void) {
+    if (g_stop_ready) return;
+    struct sigaction sa = {.sa_handler = on_stop};
+    g_stop_ready = sigaction(SIGINT, &sa, &g_old_int) == 0;
+    if (g_stop_ready && g_old_int.sa_handler == SIG_IGN) sigaction(SIGINT, &g_old_int, NULL); // started with it ignored
+}
+
+void flux_stop_end(void) {
+    if (g_stop_ready) sigaction(SIGINT, &g_old_int, NULL);
+    g_stop_ready = 0;
+}
+
+int flux_stopped(void) {
+    sigset_t waiting;
+    return g_stop || (sigpending(&waiting) == 0 && sigismember(&waiting, SIGINT) == 1);
+}
+
+static void mask_stop(int how) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigprocmask(how, &set, NULL);
+}
+
+void flux_stop_release(void) {
+    g_stop_held = 0;
+    mask_stop(SIG_UNBLOCK);
+}
+
+int flux_stop_hold(void) {
+    if (!g_stop_ready) return 0;
+    mask_stop(SIG_BLOCK);
+    g_stop_held = 1;
+    if (!g_stop) return 0;
+    flux_stop_release();
+    return 1;
+}
+
+int flux_system(const char *cmd) {
+    if (!g_stop_ready) return system(cmd);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (g_stop_held) signal(SIGINT, SIG_IGN); // a shell unblocks what it finds blocked, but keeps what is ignored
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return status;
+}
 
 void flux_usage_error(const char *usage){
     printf("usage: %s\n", usage);
@@ -323,7 +389,7 @@ void flux_run_triggers(void) {
         char cmd[512];
         // the tool may simply not be installed: nothing then reads the index either
         snprintf(cmd, sizeof(cmd), "{ %s; } >/dev/null 2>&1", g_triggers[i].cmd);
-        system(cmd);
+        flux_system(cmd);
     }
 }
 
@@ -732,7 +798,7 @@ int flux_extract_source(const char *fetched_path, const char *dest) {
         base = base ? base + 1 : fetched_path;
         snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && cp \"%s\" \"%s/%s\"",
                  dest, dest, fetched_path, dest, base);
-        return system(cmd);
+        return flux_system(cmd);
     }
     if (flux_is_zip_name(fetched_path)) {
         // unzip has no --strip-components equivalent, so extract to a scratch dir and move the top-level directory's contents up into dest
@@ -743,11 +809,11 @@ int flux_extract_source(const char *fetched_path, const char *dest) {
             "; mv " FLUX_BUILD_DIR "/zip_extract/*/.[!.]* \"%s\"/ 2>/dev/null"
             "; rm -rf \"" FLUX_BUILD_DIR "/zip_extract\"",
             dest, dest, fetched_path, dest, dest);
-        return system(cmd);
+        return flux_system(cmd);
     }
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\" && mkdir -p \"%s\" && tar -xf \"%s\" -C \"%s\" --strip-components=1",
              dest, dest, fetched_path, dest);
-    return system(cmd);
+    return flux_system(cmd);
 }
 
 int flux_cache_key(const char *name, const char *version, const char *cflags, const char *target, char *out, size_t outlen) {
@@ -841,22 +907,22 @@ static void flux_strip_and_prune(const char *destdir) {
     snprintf(cmd, sizeof(cmd),
         "find \"%s\" -type f \\( -perm -u+x -o -name '*.so*' \\) "
         "-exec strip --strip-unneeded {} + 2>/dev/null", destdir);
-    system(cmd);
+    flux_system(cmd);
 
     snprintf(cmd, sizeof(cmd), "find \"%s\" -type f -name '*.a' -delete", destdir);
-    system(cmd);
+    flux_system(cmd);
 }
 
 int flux_cache_store(const char *key, const char *destdir, const char *secret_key_path) {
     char archive[FLUX_MAX_PATH_LEN];
     snprintf(archive, sizeof(archive), "/var/cache/flux/%s.tar.zst", key);
 
-    system("mkdir -p /var/cache/flux");
+    flux_system("mkdir -p /var/cache/flux");
     flux_strip_and_prune(destdir);
 
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "tar -C \"%s\" -cf - . | zstd -o \"%s\"", destdir, archive);
-    if (system(cmd) != 0) {
+    if (flux_system(cmd) != 0) {
         flux_err("failed to create cache archive");
         return FLUX_ERR_CACHE;
     }
@@ -868,7 +934,7 @@ int flux_cache_store(const char *key, const char *destdir, const char *secret_ke
     }
 
     snprintf(cmd, sizeof(cmd), "minisign -Sm \"%s\" -s \"%s\" -W", archive, secret_key_path);
-    if (system(cmd) != 0) {
+    if (flux_system(cmd) != 0) {
         flux_err("failed to sign cache archive");
         return FLUX_ERR_CACHE;
     }
@@ -878,7 +944,7 @@ int flux_cache_store(const char *key, const char *destdir, const char *secret_ke
     if (sudo_user && strlen(sudo_user) > 0) {
         char chown_cmd[FLUX_MAX_PATH_LEN + 512];
         snprintf(chown_cmd, sizeof(chown_cmd), "chown %s:%s \"%s\" \"%s.minisig\"", sudo_user, sudo_user, archive, archive);
-        system(chown_cmd);
+        flux_system(chown_cmd);
     }
 
     flux_ok("cached: %s", archive);
@@ -888,7 +954,7 @@ int flux_cache_store(const char *key, const char *destdir, const char *secret_ke
 int flux_cache_verify(const char *path, const char *pub_path) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "minisign -Vm \"%s\" -p \"%s\"", path, pub_path);
-    if (system(cmd) != 0) {
+    if (flux_system(cmd) != 0) {
         flux_err("cache signature verification failed");
         return FLUX_ERR_CACHE;
     }
@@ -995,16 +1061,68 @@ void flux_split_git_source(const char *url, char *out_url, size_t out_url_len,
     }
 }
 
+typedef struct {
+    char url[512], ref[256], head[65]; // head: empty when it could not be had
+} remote_head_t;
+static remote_head_t *g_heads = NULL;
+static int g_head_count = 0;
+
+static FILE *ask_remote_head(const remote_head_t *h) {
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" \"%s\" 2>/dev/null | cut -f1 | tr -d '\\n'", h->url, h->ref[0] ? h->ref : "HEAD");
+    return popen(cmd, "r");
+}
+
+static void read_remote_head(remote_head_t *h, FILE *f) {
+    if (!f) return;
+    size_t n = fread(h->head, 1, sizeof(h->head) - 1, f);
+    h->head[n] = '\0';
+    if (pclose(f) != 0 || n != 40) h->head[0] = '\0';
+}
+
+void flux_fetch_remote_heads(const flux_config_t *config) {
+    if (g_heads) return;
+    char (*names)[FLUX_MAX_NAME_LEN] = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * FLUX_MAX_NAME_LEN);
+    int name_count = 0;
+    if (names) flux_db_list_installed(names, FLUX_MAX_INSTALL_QUEUE, &name_count);
+    g_heads = calloc((size_t)name_count + 1, sizeof(*g_heads));
+    for (int i = 0; g_heads && i < name_count; i++) {
+        if (!flux_is_kira_pkg(names[i])) continue;
+        char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
+        snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, names[i]);
+        flux_recipe_t recipe;
+        memset(&recipe, 0, sizeof(recipe));
+        if (access(koto_path, R_OK) != 0 || parse_kotodama(&recipe, koto_path) != FLUX_ERR_NONE) continue;
+        if (strncmp(recipe.url, "git+", 4) != 0 || recipe.sha256[0]) continue;
+        remote_head_t *h = &g_heads[g_head_count++];
+        flux_split_git_source(recipe.url, h->url, sizeof(h->url), h->ref, sizeof(h->ref));
+    }
+    free(names);
+
+    enum { AT_ONCE = 8 };
+    FILE *asked[AT_ONCE];
+    for (int i = 0; i < g_head_count + AT_ONCE; i++) {
+        if (i >= AT_ONCE && i - AT_ONCE < g_head_count) read_remote_head(&g_heads[i - AT_ONCE], asked[i % AT_ONCE]);
+        if (i < g_head_count) asked[i % AT_ONCE] = ask_remote_head(&g_heads[i]);
+    }
+}
+
 // a cheap remote lookup (no clone) for what HEAD of a branch currently points to -
 // used to detect a floating git source drifting ahead of what's actually installed
 int flux_resolve_git_remote_head(const char *url, const char *ref, char *out, size_t outlen) {
-    char cmd[768];
-    if (strlen(ref) > 0)
-        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" \"%s\" | cut -f1 | tr -d '\\n'", url, ref);
-    else
-        snprintf(cmd, sizeof(cmd), "git ls-remote \"%s\" HEAD | cut -f1 | tr -d '\\n'", url);
-    if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return -1;
-    return (strlen(out) == 40) ? 0 : -1; // a real commit hash, not an empty/error result
+    remote_head_t h = {0};
+    int known = 0;
+    for (int i = 0; i < g_head_count && !known; i++) {
+        known = strcmp(g_heads[i].url, url) == 0 && strcmp(g_heads[i].ref, ref) == 0;
+        if (known) h = g_heads[i];
+    }
+    if (!known) {
+        snprintf(h.url, sizeof(h.url), "%s", url);
+        snprintf(h.ref, sizeof(h.ref), "%s", ref);
+        read_remote_head(&h, ask_remote_head(&h));
+    }
+    snprintf(out, outlen, "%s", h.head);
+    return h.head[0] ? 0 : -1;
 }
 
 int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count) {
@@ -1026,7 +1144,7 @@ int flux_db_list_installed(char names[][FLUX_MAX_NAME_LEN], int max, int *count)
 static int files_are_identical(const char *a, const char *b) {
     char cmd[FLUX_MAX_PATH_LEN * 2 + 32];
     snprintf(cmd, sizeof(cmd), "cmp -s \"%s\" \"%s\"", a, b);
-    return system(cmd) == 0;
+    return flux_system(cmd) == 0;
 }
 
 int flux_check_file_conflicts(const char *pkg, const char **paths, int path_count, const char *staged_destdir,
@@ -1262,7 +1380,7 @@ int flux_run_script(const char *body, const char *env_prefix, int strict_errors)
 
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "sh \"%s\"", script_path);
-    int ret = system(cmd);
+    int ret = flux_system(cmd);
     remove(script_path);
     return ret;
 }
@@ -1297,6 +1415,105 @@ void flux_restart_needed(const char *name) {
     close(fd);
 }
 
+// whether a process has code mapped from a file that was replaced since it started
+static int runs_old_files(const char *pid) {
+    char path[64], line[PATH_MAX + 128];
+    snprintf(path, sizeof(path), "/proc/%s/maps", pid);
+    FILE *f = fopen(path, "r");
+    int old = 0;
+    while (f && !old && fgets(line, sizeof(line), f)) {
+        char perms[8] = "", file[8] = "";
+        if (sscanf(line, "%*s %7s %*s %*s %*s %7s", perms, file) != 2 || perms[2] != 'x' || !strstr(line, " (deleted)\n")) continue;
+        old = strncmp(file, "/usr/", 5) == 0 || strncmp(file, "/lib/", 5) == 0 || strncmp(file, "/bin/", 5) == 0 || strncmp(file, "/sbin/", 6) == 0;
+    }
+    if (f) fclose(f);
+    return old;
+}
+
+static void read_comm(const char *pid, char *out, size_t outlen) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%s/comm", pid);
+    FILE *f = fopen(path, "r");
+    out[0] = '\0';
+    if (f && fgets(out, (int)outlen, f)) strip_newline(out);
+    if (f) fclose(f);
+}
+
+// The program's own name, not that of one of its processes ("Web Content" is firefox); a script's is in comm. `lasts`: only
+// a restart of the computer ends it (a service, the compositor), closing a window does not
+static void name_program(const char *pid, char *out, size_t outlen, int *lasts) {
+    char path[64], exe[PATH_MAX], line[256], parent[16] = "", parent_comm[32];
+    snprintf(path, sizeof(path), "/proc/%s/exe", pid);
+    ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+    exe[n > 0 ? n : 0] = '\0';
+    char *deleted = strstr(exe, " (deleted)");
+    if (deleted) *deleted = '\0';
+    const char *name = base_name(exe);
+    if (!name[0] || strncmp(name, "python", 6) == 0) read_comm(pid, out, outlen);
+    else snprintf(out, outlen, "%s", name);
+
+    int uid = 0;
+    snprintf(path, sizeof(path), "/proc/%s/status", pid);
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        sscanf(line, "PPid: %15s", parent);
+        sscanf(line, "Uid: %d", &uid);
+    }
+    if (f) fclose(f);
+    read_comm(parent, parent_comm, sizeof(parent_comm));
+    *lasts = uid < 1000 || strcmp(parent_comm, "runsv") == 0 || strcmp(out, "Hyprland") == 0;
+}
+
+#define NAMES_SHOWN 5
+
+void flux_print_restart(void) {
+    if (!isatty(STDOUT_FILENO)) return;
+    enum { MAX_NAMES = 64 };
+    char names[2][MAX_NAMES][64]; // 1: until the computer restarts, 0: until it is closed
+    int counts[2] = {0, 0};
+
+    FILE *f = fopen(FLUX_RESTART_PATH, "r");
+    char line[64];
+    while (f && counts[1] < MAX_NAMES && fgets(line, sizeof(line), f)) {
+        strip_newline(line);
+        int seen = 0;
+        for (int i = 0; i < counts[1]; i++) seen |= strcmp(names[1][i], line) == 0;
+        if (!seen && line[0]) snprintf(names[1][counts[1]++], sizeof(names[0][0]), "%s", line);
+    }
+    if (f) fclose(f);
+
+    char own_space[64] = "", space[64], path[288];
+    ssize_t own_len = readlink("/proc/self/ns/mnt", own_space, sizeof(own_space));
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    while (d && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9' || atoi(e->d_name) == getpid()) continue;
+        // a Flatpak app has files of its own under the same paths
+        snprintf(path, sizeof(path), "/proc/%s/ns/mnt", e->d_name);
+        if (readlink(path, space, sizeof(space)) != own_len || memcmp(space, own_space, (size_t)own_len) != 0) continue;
+        if (!runs_old_files(e->d_name)) continue;
+        char name[64];
+        int lasts, seen = 0;
+        name_program(e->d_name, name, sizeof(name), &lasts);
+        if (!name[0] || strcmp(name, "sudo") == 0) continue;
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; i < counts[k]; i++) seen |= strcmp(names[k][i], name) == 0;
+        if (!seen && counts[lasts] < MAX_NAMES) snprintf(names[lasts][counts[lasts]++], sizeof(names[0][0]), "%s", name);
+    }
+    if (d) closedir(d);
+
+    int total = counts[0] + counts[1], shown = 0;
+    if (total == 0) return;
+    char list[NAMES_SHOWN * 66 + 32] = "";
+    size_t used = 0;
+    for (int k = 1; k >= 0; k--)
+        for (int i = 0; i < counts[k] && shown < NAMES_SHOWN; i++, shown++)
+            used += (size_t)snprintf(list + used, sizeof(list) - used, "%s%s", shown ? ", " : "", names[k][i]);
+    if (total > shown) snprintf(list + used, sizeof(list) - used, " and %d more", total - shown);
+    flux_warn("%s to finish: %s still %s old version", counts[1] ? "restart the computer" : "close and open again", list,
+              total == 1 ? "runs its" : "run their");
+}
+
 int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
@@ -1304,6 +1521,42 @@ int flux_fetch_latest_git_tag(const char *repo_url, char *out, size_t outlen) {
              " echo \"$tags\" | sed 's#.*refs/tags/##' | sort -V | tail -n 1", repo_url);
     if (flux_read_command(cmd, out, outlen) != FLUX_ERR_NONE) return FLUX_ERR_NETWORK;
     return out[0] != '\0' ? FLUX_ERR_NONE : FLUX_ERR_NOT_FOUND;
+}
+
+// "#RRGGBB" of The Line's config.json. The file is the user's and flux is root: only a plain file is read, and only a color taken
+static int read_accent(int rgb[3]) {
+    const char *user = getenv("SUDO_USER");
+    struct passwd *pw = geteuid() == 0 && user ? getpwnam(user) : getpwuid(getuid());
+    char path[PATH_MAX], text[16384];
+    if (!pw || snprintf(path, sizeof(path), "%s/.config/the-line/config.json", pw->pw_dir) >= (int)sizeof(path)) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    ssize_t n = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? read(fd, text, sizeof(text) - 1) : 0;
+    if (fd >= 0) close(fd);
+    if (n <= 0) return 0;
+    text[n] = '\0';
+    const char *key = strstr(text, "\"accent\"");
+    return key && sscanf(key + 8, " : \"#%2x%2x%2x\"", (unsigned *)&rgb[0], (unsigned *)&rgb[1], (unsigned *)&rgb[2]) == 3;
+}
+
+static char g_accent[32], g_line_red[32];
+
+static void set_accent(void) {
+    int rgb[3];
+    if (!read_accent(rgb)) memcpy(rgb, (int[]){154, 92, 255}, sizeof(rgb));
+    snprintf(g_accent, sizeof(g_accent), "\033[38;2;%d;%d;%dm", rgb[0], rgb[1], rgb[2]);
+    int away = abs(rgb[0] - 239) + abs(rgb[1] - 122) + abs(rgb[2] - 94);
+    snprintf(g_line_red, sizeof(g_line_red), "%s", away < 150 ? "\033[38;2;255;45;45m" : FLUX_RED);
+}
+
+const char *flux_accent(void) {
+    if (!g_accent[0]) set_accent();
+    return g_accent;
+}
+
+const char *flux_line_red(void) {
+    if (!g_accent[0]) set_accent();
+    return g_line_red;
 }
 
 int flux_colors_enabled(void) {

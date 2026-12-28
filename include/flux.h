@@ -21,6 +21,7 @@
 #define FLUX_ERR_CONTAINER 9
 #define FLUX_ERR_SOURCE 10
 #define FLUX_ERR_KOTODAMA 11
+#define FLUX_ERR_STOPPED 130 // by Ctrl-C
 
 
 #define FLUX_MAX_DEPS        64
@@ -121,6 +122,8 @@ typedef struct {
     char source; // 'K' = kotodama, 'A' = alpine
     long size; // download size in bytes for source=='A' (from the Alpine index) or cached; 0 when nobody knows
     int cached; // kotodama: the binary cache has it, nothing to build
+    int cloned; // kotodama: its git source is in the build directory already
+    int scripts_ok; // alpine: the user said yes to its scripts
 } flux_queue_entry_t;
 
 typedef struct {

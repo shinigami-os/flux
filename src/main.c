@@ -95,6 +95,9 @@ int main(int argc, char **argv) {
     }
     // a private or missing git source must be skipped, never ask for a GitHub login in the middle of a command
     setenv("GIT_TERMINAL_PROMPT", "0", 1);
+    // git waits forever on a connection that died without a word: after a minute of nothing it gives up, and flux tries again
+    setenv("GIT_HTTP_LOW_SPEED_LIMIT", "1", 0);
+    setenv("GIT_HTTP_LOW_SPEED_TIME", "60", 0);
     char *command = argv[1];
     if (strcmp(command, "--version") == 0 || strcmp(command, "-v") == 0)
         command = "version";

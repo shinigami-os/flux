@@ -46,8 +46,8 @@ const char *flux_ui_log_path(void);
 long flux_ui_log_position(void);
 // the last lines of the log between two positions that are not flux's own steps
 void flux_ui_print_excerpt(long from, long to, int lines);
-// leaves the line on the screen, full, with its red parts
-void flux_ui_keep_line(void);
+// leaves the line on the screen, `done` (0..1) of it in the accent, with its red parts
+void flux_ui_keep_line(double done);
 
 void flux_format_bytes(double bytes, char *out, size_t outlen);
 void flux_format_seconds(double seconds, char *out, size_t outlen);

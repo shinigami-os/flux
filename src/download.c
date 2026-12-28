@@ -213,14 +213,14 @@ int flux_download_batch(const flux_download_item_t *items, int count) {
         if (run_curl(items, count, state, sizes, &finished, order) != 0) break;
         int again = 0;
         for (int i = 0; i < count; i++) again |= was_cut(state[i]);
-        if (!again || attempt == TRIES) break;
+        if (!again || attempt == TRIES || flux_stopped()) break;
         sleep((unsigned)attempt * 2);
     }
     for (int i = 0; i < count; i++) failed += state[i] != FETCHED;
 
     if (flux_ui_on()) flux_ui_transfer_end();
     if (own_ui) flux_ui_end();
-    for (int i = 0; i < count && count > 1; i++)
+    for (int i = 0; i < count && count > 1 && !flux_stopped(); i++)
         if (state[i] != FETCHED) flux_note("failed to download %s, will retry during install", file_name(items[i].dest));
     free(state);
     free(order);

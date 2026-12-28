@@ -39,7 +39,7 @@ int flux_list(int argc, char **argv, const char *usage) {
             else printf("%-32s %-12s %-9s %s\n", "PACKAGE", "VERSION", "SOURCE", "");
         }
         if (flux_colors_enabled())
-            printf(FLUX_ACCENT "%-32s" FLUX_RESET " %-12s %-9s %s\n", info.name, info.version, info.source, info.auto_installed ? "auto" : "");
+            printf("%s%-32s" FLUX_RESET " %-12s %-9s %s\n", FLUX_ACCENT, info.name, info.version, info.source, info.auto_installed ? "auto" : "");
         else
             printf("%-32s %-12s %-9s %s\n", info.name, info.version, info.source, info.auto_installed ? "auto" : "");
         shown++;

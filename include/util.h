@@ -34,6 +34,19 @@ int flux_held_set(const char *name, int held);
 void flux_split_git_source(const char *url, char *out_url, size_t out_url_len,
                             char *out_ref, size_t out_ref_len);
 int flux_resolve_git_remote_head(const char *url, const char *ref, char *out, size_t outlen);
+// asks for the heads of every installed rolling package at once, for the calls of the above that follow
+void flux_fetch_remote_heads(const flux_config_t *config);
+
+// Ctrl-C while packages are installed. After flux_stop_begin() it no longer ends flux: what runs is cut short (its children
+// get the same signal), and flux_stopped() tells the batch to end properly. Between hold and release, while the files of
+// a package are changed, it waits instead; hold returns 1, holding nothing, when the batch was already told to stop
+void flux_stop_begin(void);
+void flux_stop_end(void);
+int flux_stopped(void);
+int flux_stop_hold(void);
+void flux_stop_release(void);
+// system(), which hides Ctrl-C from its caller, except between begin and end
+int flux_system(const char *cmd);
 int flux_autoremove_orphans(int *removed_count, int dry_run);
 
 // the parsed form of one package's own declared runtime deps - either a kotodama recipe's rdeps,
@@ -159,10 +172,12 @@ void flux_sys_update_done(const char *name);
 void flux_restart_needed(const char *name);
 int flux_update_grub(void); // FLUX_ERR_NOT_FOUND without GRUB
 void flux_found_update_version(const char *name, char *out, size_t outlen);
+// on a terminal, one line with the programs that still run files flux has replaced
+void flux_print_restart(void);
 
 // The Line's colors
 #define FLUX_RESET  "\033[0m"
-#define FLUX_ACCENT "\033[38;2;154;92;255m"
+#define FLUX_ACCENT flux_accent()
 #define FLUX_BRIGHT "\033[1;38;2;236;232;225m"
 #define FLUX_TEXT   "\033[38;2;236;232;225m"
 #define FLUX_MUTED  "\033[38;2;156;150;140m"
@@ -172,6 +187,8 @@ void flux_found_update_version(const char *name, char *out, size_t outlen);
 #define FLUX_AMBER  "\033[38;2;232;176;75m"
 #define FLUX_RED    "\033[38;2;239;122;94m"
 
+const char *flux_accent(void);     // the one chosen in The Line, else Kira's violet
+const char *flux_line_red(void);   // FLUX_RED, or a stronger one next to an accent that looks like it
 int flux_colors_enabled(void);
 const char *flux_color(const char *color); // color, or "" when stdout gets none
 void flux_set_quiet(int on);   // suppresses flux_step/flux_action/flux_ok during a batch without a live area

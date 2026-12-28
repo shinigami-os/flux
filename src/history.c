@@ -84,7 +84,7 @@ static void delete_tree(int id, const char *name) {
     char path[FLUX_MAX_PATH_LEN], cmd[FLUX_MAX_PATH_LEN + 16];
     entry_path(path, sizeof(path), id, name);
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", path);
-    system(cmd);
+    flux_system(cmd);
 }
 
 void flux_history_command(int argc, char **argv) {
@@ -188,7 +188,7 @@ static int put_back(const char *root, int only_missing) {
     fclose(list);
     if (count == 0) return FLUX_ERR_NONE;
     snprintf(cmd, sizeof(cmd), "tar -C \"%s\" -cf - -T \"%s\" | tar -C / -xpf -", root, list_path);
-    return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+    return flux_system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
 // Kept as hard links: the new version takes their names, not their contents, so nothing is copied and they only take room
@@ -229,13 +229,13 @@ static int save_files(const char *pkg, const char **coming, int coming_count) {
     if (copies == 0) return FLUX_ERR_NONE;
     char cmd[FLUX_MAX_PATH_LEN * 3];
     snprintf(cmd, sizeof(cmd), "tar -C / -cf - -T \"%s\" | tar -C \"%s\" -xpf -", to_copy, root);
-    return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+    return flux_system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
 static int copy_file(const char *from, const char *to) {
     char cmd[FLUX_MAX_PATH_LEN * 4];
     snprintf(cmd, sizeof(cmd), "cp -p \"%s\" \"%s\"", from, to);
-    return system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
+    return flux_system(cmd) == 0 ? FLUX_ERR_NONE : FLUX_ERR_GENERAL;
 }
 
 static const char *const g_record_files[] = {"info", "files", "checksums", NULL};
