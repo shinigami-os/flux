@@ -35,6 +35,10 @@ static alpine_repos_t *g_active_repos = NULL;
 // the batch being installed, and how far it is
 static const flux_install_queue_t *g_queue = NULL;
 static int g_queue_at = 0;
+// the installed packages it replaces by others, see find_replaced()
+#define MAX_REPLACED 32
+static struct { char name[ALPINE_MAX_NAME_LEN], by[ALPINE_MAX_NAME_LEN]; } g_replaced[MAX_REPLACED];
+static int g_replaced_count = 0;
 
 void flux_install_keep_reasons(void) { g_keep_reasons = 1; }
 
@@ -520,78 +524,121 @@ static int collect_files_from_destdir(const char *destdir, char files[][FLUX_MAX
     return FLUX_ERR_NONE;
 }
 
+static int is_from_alpine(const char *installed) {
+    flux_pkg_info_t info;
+    return flux_db_read_info(installed, &info) == FLUX_ERR_NONE && strcmp(info.source, "alpine") == 0;
+}
+
+static int is_replaced(const char *installed) {
+    for (int i = 0; i < g_replaced_count; i++)
+        if (strcmp(g_replaced[i].name, installed) == 0) return 1;
+    return 0;
+}
+
+// installed Alpine packages that provide, like the incoming one, a name with a version
+static int find_alternatives(const alpine_repos_t *repos, const alpine_pkg_t *incoming, char out[][ALPINE_MAX_NAME_LEN], int max) {
+    alpine_dep_t provides[ALPINE_MAX_TOKENS_PER_LINE];
+    int provide_count = 0, name_count = 0, count = 0, installed_count = 0;
+    alpine_parse_dep_line(incoming->provides_raw, provides, ALPINE_MAX_TOKENS_PER_LINE, &provide_count);
+    for (int i = 0; i < provide_count; i++) {
+        if (!strchr(provides[i].token, '=') || strchr(provides[i].token, ':')) continue;
+        char bare[ALPINE_MAX_DEP_TOKEN_LEN];
+        alpine_strip_constraint(provides[i].token, bare, sizeof(bare));
+        snprintf(provides[name_count++].token, sizeof(provides[0].token), "%s", bare);
+    }
+    if (name_count == 0) return 0;
+
+    char (*installed)[FLUX_MAX_NAME_LEN] = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * FLUX_MAX_NAME_LEN);
+    if (!installed) return 0;
+    flux_db_list_installed(installed, FLUX_MAX_INSTALL_QUEUE, &installed_count);
+    for (int j = 0; j < installed_count && count < max; j++) {
+        if (strcmp(installed[j], incoming->name) == 0) continue;
+        const alpine_pkg_t *other = alpine_repos_find_by_name(repos, installed[j], NULL);
+        int same = 0;
+        for (int i = 0; other && i < name_count && !same; i++) same = alpine_provides_matches(other->provides_raw, provides[i].token);
+        if (same && is_from_alpine(installed[j])) snprintf(out[count++], ALPINE_MAX_NAME_LEN, "%s", installed[j]);
+    }
+    free(installed);
+    return count;
+}
+
+// the installed package that needs `name` by its own name, "" when none does or when this batch replaces it anyway
+static void find_who_needs(const char *name, flux_config_t *config, const alpine_repos_t *repos, char *who, size_t wholen) {
+    who[0] = '\0';
+    int installed_count = 0;
+    char (*installed)[FLUX_MAX_NAME_LEN] = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * FLUX_MAX_NAME_LEN);
+    pkg_dep_cache_t *cache = malloc(sizeof(*cache));
+    if (installed && cache) flux_db_list_installed(installed, FLUX_MAX_INSTALL_QUEUE, &installed_count);
+    for (int j = 0; j < installed_count && !who[0]; j++) {
+        if (strcmp(installed[j], name) == 0 || is_replaced(installed[j])) continue;
+        build_dep_cache(installed[j], config, repos, cache);
+        if (!cache->valid) continue;
+        int by_name = 0;
+        for (int r = 0; cache->is_kira && r < FLUX_MAX_RDEPS; r++) by_name |= strcmp(cache->rdeps[r], name) == 0;
+        for (int t = 0; !cache->is_kira && t < cache->token_count; t++) {
+            char bare[ALPINE_MAX_DEP_TOKEN_LEN];
+            alpine_strip_constraint(cache->tokens[t].token, bare, sizeof(bare));
+            by_name |= strcmp(bare, name) == 0;
+        }
+        if (by_name) snprintf(who, wholen, "%s", installed[j]);
+    }
+    free(installed);
+    free(cache);
+}
+
 // apk's rule: packages that provide the same name with a version (icu-data-en and icu-data-full both provide
 // icu-data=78.3) are alternatives, and installing one replaces the other. Without it the second one stopped on a file
 // conflict, so Sleex (icu-data-full) could not join The Line (icu-data-en, through Hyprland's icu-libs). An installed
 // package that something else needs by its own name is never replaced.
 static int find_superseded(const alpine_repos_t *repos, const alpine_pkg_t *incoming, flux_config_t *config,
                            char out[][ALPINE_MAX_NAME_LEN], int max, int *count) {
-    *count = 0;
+    *count = find_alternatives(repos, incoming, out, max);
+    for (int k = 0; k < *count; k++) {
+        char who[FLUX_MAX_NAME_LEN];
+        find_who_needs(out[k], config, repos, who, sizeof(who));
+        if (!who[0]) continue;
+        flux_err("'%s' would replace '%s', which '%s' needs", incoming->name, out[k], who);
+        return FLUX_ERR_DEPENDENCY;
+    }
+    return FLUX_ERR_NONE;
+}
+
+// Whether `owner`, whose file is in the way, is an alternative too: all it provides (boost1.84: the commands b2, bcp and
+// bjam) comes with the incoming package as well, and nothing needs it by its own name
+static int can_take_over(const char *incoming, const char *owner, flux_config_t *config, const alpine_repos_t *repos) {
+    const alpine_pkg_t *p = alpine_repos_find_by_name(repos, incoming, NULL), *o = alpine_repos_find_by_name(repos, owner, NULL);
+    if (!p || !o || !is_from_alpine(owner)) return 0;
     alpine_dep_t provides[ALPINE_MAX_TOKENS_PER_LINE];
     int provide_count = 0;
-    alpine_parse_dep_line(incoming->provides_raw, provides, ALPINE_MAX_TOKENS_PER_LINE, &provide_count);
-
-    char (*installed)[FLUX_MAX_NAME_LEN] = NULL;
-    int installed_count = 0;
+    alpine_parse_dep_line(o->provides_raw, provides, ALPINE_MAX_TOKENS_PER_LINE, &provide_count);
     for (int i = 0; i < provide_count; i++) {
-        const char *tok = provides[i].token;
-        if (!strchr(tok, '=') || strchr(tok, ':')) continue;
         char bare[ALPINE_MAX_DEP_TOKEN_LEN];
-        alpine_strip_constraint(tok, bare, sizeof(bare));
+        alpine_strip_constraint(provides[i].token, bare, sizeof(bare));
+        if (!alpine_provides_matches(p->provides_raw, bare)) return 0;
+    }
+    char who[FLUX_MAX_NAME_LEN];
+    find_who_needs(owner, config, repos, who, sizeof(who));
+    return provide_count > 0 && !who[0];
+}
 
-        if (!installed) {
-            installed = malloc((size_t)FLUX_MAX_INSTALL_QUEUE * FLUX_MAX_NAME_LEN);
-            if (!installed) return FLUX_ERR_GENERAL;
-            flux_db_list_installed(installed, FLUX_MAX_INSTALL_QUEUE, &installed_count);
-        }
-        for (int j = 0; j < installed_count && *count < max; j++) {
-            if (strcmp(installed[j], incoming->name) == 0) continue;
-            flux_pkg_info_t info;
-            if (flux_db_read_info(installed[j], &info) != FLUX_ERR_NONE || strcmp(info.source, "alpine") != 0) continue;
-            const alpine_pkg_t *other = alpine_repos_find_by_name(repos, installed[j], NULL);
-            if (!other || !alpine_provides_matches(other->provides_raw, bare)) continue;
-            int dup = 0;
-            for (int k = 0; k < *count; k++)
-                if (strcmp(out[k], installed[j]) == 0) dup = 1;
-            if (!dup) snprintf(out[(*count)++], ALPINE_MAX_NAME_LEN, "%s", installed[j]);
-        }
-    }
-    if (*count == 0) {
-        free(installed);
-        return FLUX_ERR_NONE;
-    }
-
-    pkg_dep_cache_t *cache = malloc(sizeof(*cache));
-    if (!cache) {
-        free(installed);
-        return FLUX_ERR_GENERAL;
-    }
-    int err = FLUX_ERR_NONE;
-    for (int j = 0; j < installed_count && err == FLUX_ERR_NONE; j++) {
-        build_dep_cache(installed[j], config, repos, cache);
-        if (!cache->valid) continue;
-        for (int k = 0; k < *count && err == FLUX_ERR_NONE; k++) {
-            if (strcmp(installed[j], out[k]) == 0) continue;
-            int by_name = 0;
-            if (cache->is_kira) {
-                for (int r = 0; r < FLUX_MAX_RDEPS; r++)
-                    if (strcmp(cache->rdeps[r], out[k]) == 0) by_name = 1;
-            } else {
-                for (int t = 0; t < cache->token_count; t++) {
-                    char bare[ALPINE_MAX_DEP_TOKEN_LEN];
-                    alpine_strip_constraint(cache->tokens[t].token, bare, sizeof(bare));
-                    if (strcmp(bare, out[k]) == 0) by_name = 1;
-                }
-            }
-            if (by_name) {
-                flux_err("'%s' would replace '%s', which '%s' needs", incoming->name, out[k], installed[j]);
-                err = FLUX_ERR_DEPENDENCY;
+// Fills g_replaced: a new package goes before an installed one, or the update of what it replaces would be downloaded and
+// installed to be removed again (boost1.84-dev, once boost-dev wants boost1.93-dev)
+static void find_replaced(const flux_install_queue_t *queue, const alpine_repos_t *repos) {
+    g_replaced_count = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < queue->count; i++) {
+            const char *name = queue->pkgs[i].name;
+            if (queue->pkgs[i].source != 'A' || flux_db_is_installed(name) != pass || is_replaced(name)) continue;
+            const alpine_pkg_t *p = alpine_repos_find_by_name(repos, name, NULL);
+            char found[8][ALPINE_MAX_NAME_LEN];
+            int count = p ? find_alternatives(repos, p, found, 8) : 0;
+            for (int k = 0; k < count && g_replaced_count < MAX_REPLACED; k++) {
+                if (is_replaced(found[k])) continue;
+                snprintf(g_replaced[g_replaced_count].name, ALPINE_MAX_NAME_LEN, "%s", found[k]);
+                snprintf(g_replaced[g_replaced_count++].by, ALPINE_MAX_NAME_LEN, "%s", name);
             }
         }
     }
-    free(cache);
-    free(installed);
-    return err;
 }
 
 static int ask_scripts(const char *name, char bodies[ALPINE_TRIGGER_COUNT][FLUX_MAX_HOOK_LEN]) {
@@ -761,11 +808,17 @@ static int try_alpine_install(const char *pkg, flux_config_t *config) {
     }
 
     // checked, and any trigger scripts surfaced, BEFORE anything touches the real root
-    char conflict_owner[FLUX_MAX_NAME_LEN], conflict_path[FLUX_MAX_PATH_LEN];
-    if (flux_check_file_conflicts(found.name, file_ptrs, file_count, destdir,
+    char conflict_owner[FLUX_MAX_NAME_LEN] = "", conflict_path[FLUX_MAX_PATH_LEN] = "";
+    while (flux_check_file_conflicts(found.name, file_ptrs, file_count, destdir,
                                    (const char (*)[ALPINE_MAX_NAME_LEN])direct_deps, direct_dep_count,
                                    conflict_owner, sizeof(conflict_owner),
                                    conflict_path, sizeof(conflict_path)) != FLUX_ERR_NONE) {
+        if (g_active_repos && superseded_count < 8 && direct_dep_count < ALPINE_MAX_RESOLVED_DEPS &&
+            can_take_over(found.name, conflict_owner, config, g_active_repos)) {
+            snprintf(superseded[superseded_count++], ALPINE_MAX_NAME_LEN, "%s", conflict_owner);
+            snprintf(direct_deps[direct_dep_count++], ALPINE_MAX_NAME_LEN, "%s", conflict_owner);
+            continue;
+        }
         flux_err("'%s' conflicts with already-installed '%s' over %s", found.name, conflict_owner, conflict_path);
         free(installed_files);
         free(file_ptrs);
@@ -1321,6 +1374,40 @@ static void finish_triggers(void) {
     flux_run_triggers();
 }
 
+// everything the asked for packages need, in dependency order. Called again on the same ctx, it starts over
+static int resolve_queue(int argc, char **argv, flux_config_t *config, collect_ctx_t *ctx, flux_install_queue_t *queue) {
+    alpine_repos_t repos = ctx->repos;
+    int repos_loaded = ctx->repos_loaded;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->repos = repos;
+    ctx->repos_loaded = repos_loaded;
+    ctx->config = config;
+    ctx->roots = argv;
+    ctx->root_count = argc;
+    memset(queue, 0, sizeof(*queue));
+    char visited[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    memset(visited, 0, sizeof(visited));
+    int visited_count = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (flux_is_kira_pkg(argv[i])) {
+            char koto_path[FLUX_MAX_PATH_LEN * 2];
+            snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, argv[i]);
+            struct stat st;
+            if (stat(koto_path, &st) != 0) {
+                flux_err("no recipe found for '%s'", argv[i]);
+                return FLUX_ERR_NOT_FOUND;
+            }
+        }
+        int err = collect_deps(argv[i], ctx, queue, visited, &visited_count);
+        if (err != FLUX_ERR_NONE) return err;
+        // asked for by name, already there: it was wanted, not only a dependency (autoremove must keep it)
+        if (!g_auto_installed && !g_keep_reasons && flux_db_is_installed(argv[i]))
+            flux_db_set_auto_installed(argv[i], 0);
+    }
+    return FLUX_ERR_NONE;
+}
+
 // resolves one or more top-level package names into a single queue, confirms
 // once (a readable grid past one entry), downloads everything at once, then
 // installs each queue member in dependency order - each install is still a
@@ -1331,34 +1418,20 @@ static int install_queue(int argc, char **argv, flux_config_t *config) {
     flux_ui_phase("working out what is needed", 0);
 
     flux_install_queue_t queue;
-    memset(&queue, 0, sizeof(queue));
-    char visited[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
-    memset(visited, 0, sizeof(visited));
-    int visited_count = 0;
-
     collect_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.config = config;
-    ctx.roots = argv;
-    ctx.root_count = argc;
-
-    for (int i = 0; i < argc; i++) {
-        if (flux_is_kira_pkg(argv[i])) {
-            char koto_path[FLUX_MAX_PATH_LEN * 2];
-            snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, argv[i]);
-            struct stat st;
-            if (stat(koto_path, &st) != 0) {
-                flux_err("no recipe found for '%s'", argv[i]);
-                alpine_repos_free(&ctx.repos);
-                return FLUX_ERR_NOT_FOUND;
-            }
-        }
-        int err = collect_deps(argv[i], &ctx, &queue, visited, &visited_count);
+    for (;;) {
+        int err = resolve_queue(argc, argv, config, &ctx, &queue);
         if (err != FLUX_ERR_NONE) { alpine_repos_free(&ctx.repos); return err; }
-        // asked for by name, already there: it was wanted, not only a dependency (autoremove must keep it)
-        if (!g_auto_installed && !g_keep_reasons && flux_db_is_installed(argv[i]))
-            flux_db_set_auto_installed(argv[i], 0);
+        if (!ctx.repos_loaded) break;
+        find_replaced(&queue, &ctx.repos);
+        int kept = 0;
+        for (int i = 0; i < argc; i++)
+            if (!g_keep_reasons || !is_replaced(argv[i])) argv[kept++] = argv[i];
+        if (kept == argc) break;
+        argc = kept;
     }
+    for (int i = 0; i < g_replaced_count; i++) flux_step("%s will replace %s", g_replaced[i].by, g_replaced[i].name);
 
     if (queue.count == 0) {
         flux_ok("all packages are already installed");
@@ -1377,7 +1450,9 @@ static int install_queue(int argc, char **argv, flux_config_t *config) {
         flux_ui_keep_log();
         flux_ui_phase("installing", 1);
         flux_ui_item(queue.pkgs[0].name, queue.pkgs[0].version);
+        g_active_repos = ctx.repos_loaded ? &ctx.repos : NULL;
         int err = flux_install(1, one_argv, "flux install <pkg>");
+        g_active_repos = NULL;
         g_skip_deps = 0;
         g_auto_installed = 0;
         if (live) {
