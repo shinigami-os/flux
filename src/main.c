@@ -124,5 +124,7 @@ int main(int argc, char **argv) {
         }
     }
     flux_err("unknown command: %s", command);
+    if (strcmp(command, "update") == 0)
+        printf("'sudo flux check' looks for updates, 'sudo flux upgrade' installs them\n");
     return FLUX_ERR_USAGE;
 }
