@@ -222,6 +222,70 @@ static void collect_floating_git_updates(const flux_config_t *config,
     }
 }
 
+// whether a recipe's runtime dependency is there, a name another package provides ("ninja" is samurai) included. What no
+// index knows can't be installed either: not reported
+static int is_there(const char *dep, const alpine_repos_t *repos, const char **version) {
+    if (flux_db_is_installed(dep) || flux_is_held(dep)) return 1;
+    if (flux_is_kira_pkg(dep)) return 0;
+    const alpine_pkg_t *p = repos ? alpine_repos_find_by_name(repos, dep, NULL) : NULL;
+    if (!p && repos) p = alpine_repos_find_provider(repos, dep, NULL);
+    if (!p || flux_db_is_installed(p->name) || flux_is_from_base(p->name)) return 1;
+    *version = p->version;
+    return 0;
+}
+
+// a dependency that failed (a download cut in the middle) while the package that wants it went in: that one is current, so
+// nothing else here would ever bring the missing one back
+static void collect_missing_deps(const flux_config_t *config, const alpine_repos_t *repos,
+                                 char outdated[][FLUX_MAX_NAME_LEN], int max, int *count) {
+    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
+    int n = 0;
+    if (flux_db_list_installed(names, FLUX_MAX_INSTALL_QUEUE, &n) != FLUX_ERR_NONE) return;
+
+    flux_table_row_t rows[FLUX_MAX_INSTALL_QUEUE];
+    int rows_count = 0;
+
+    for (int i = 0; i < n; i++) {
+        if (!flux_is_kira_pkg(names[i]) || flux_is_held(names[i])) continue;
+        char koto_path[FLUX_MAX_PATH_LEN * 2 + 16];
+        snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, names[i]);
+        flux_recipe_t recipe;
+        memset(&recipe, 0, sizeof(recipe));
+        if (parse_kotodama(&recipe, koto_path) != FLUX_ERR_NONE) continue;
+
+        for (int d = 0; d < FLUX_MAX_RDEPS && *count < max; d++) {
+            const char *dep = recipe.rdeps[d];
+            const char *version = "";
+            if (dep[0] == '\0' || is_there(dep, repos, &version)) continue;
+            int already_listed = 0;
+            for (int j = 0; j < *count; j++)
+                if (strcmp(outdated[j], dep) == 0) { already_listed = 1; break; }
+            if (already_listed) continue;
+
+            flux_recipe_t missing;
+            if (flux_is_kira_pkg(dep)) {
+                snprintf(koto_path, sizeof(koto_path), "%s/%s/kotodama", config->local_repo_path, dep);
+                memset(&missing, 0, sizeof(missing));
+                if (parse_kotodama(&missing, koto_path) != FLUX_ERR_NONE) continue;
+                version = missing.version[0] ? missing.version : "latest";
+            }
+            snprintf(rows[rows_count].col1, sizeof(rows[rows_count].col1), "%s", dep);
+            snprintf(rows[rows_count].col2, sizeof(rows[rows_count].col2), "%s, wanted by %s", version, names[i]);
+            rows_count++;
+            note_update(dep, version);
+            strncpy(outdated[*count], dep, FLUX_MAX_NAME_LEN - 1);
+            (*count)++;
+        }
+    }
+
+    if (rows_count > 0) {
+        char title[64];
+        snprintf(title, sizeof(title), "%d missing dependenc%s", rows_count, rows_count == 1 ? "y" : "ies");
+        printf("\n");
+        flux_print_table(title, rows, rows_count);
+    }
+}
+
 int flux_sync_recipe_repo(flux_config_t *config, char *old_head_out, size_t old_head_len, int *have_old_head_out) {
     char git_dir[FLUX_MAX_PATH_LEN + 8];
     snprintf(git_dir, sizeof(git_dir), "%s/.git", config->local_repo_path);
@@ -311,6 +375,7 @@ int flux_collect_package_updates(flux_config_t *config, char outdated[][FLUX_MAX
     flux_step("checking rolling git sources...");
     collect_floating_git_updates(config, outdated, max, count);
     collect_rebuilds(config, have_alpine_repos ? &alpine_repos : NULL, outdated, max, count);
+    collect_missing_deps(config, have_alpine_repos ? &alpine_repos : NULL, outdated, max, count);
 
     if (have_alpine_repos) alpine_repos_free(&alpine_repos);
 

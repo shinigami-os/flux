@@ -1252,6 +1252,10 @@ int flux_is_kira_pkg(const char *name) {
     return strncmp(name, "kira-", 5) == 0;
 }
 
+int flux_is_from_base(const char *name) {
+    return strcmp(name, "musl") == 0 || strcmp(name, "busybox") == 0 || strcmp(name, "kmod-libs") == 0;
+}
+
 int flux_run_script(const char *body, const char *env_prefix, int strict_errors) {
     if (!body || strlen(body) == 0) return 0;
 

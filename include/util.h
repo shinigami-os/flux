@@ -80,6 +80,11 @@ int flux_diff_modified_files(flux_modified_file_t *out, int max, int *count);
 
 // true if name is routed to kotodama (Kira's own software); false routes to Alpine
 int flux_is_kira_pkg(const char *name);
+// kira-base's bootstrap layer (musl, static busybox, libkmod): never flux-managed, always there
+int flux_is_from_base(const char *name);
+// the names flux_install is given next come from a check and not from the user: each stays what it was, asked for or only a
+// dependency (a missing one is a dependency)
+void flux_install_keep_reasons(void);
 
 // matches apk's own conffile handling: on an upgrade (pkg already installed), any /etc file whose
 // live content no longer matches what pkg itself originally shipped was modified locally since

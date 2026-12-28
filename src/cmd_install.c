@@ -26,12 +26,20 @@ static int g_flatpak = 0;
 // for `flux autoremove`, and the "Installing" vs "installing dependency" header)
 static int g_skip_deps = 0;
 static int g_verbose = 0;
+static int g_keep_reasons = 0; // see flux_install_keep_reasons()
 static int g_keep_build_deps = 0;
 // set right before installing a resolved queue, so try_alpine_install() reuses the index that walk already loaded instead of refetching it per package
 static alpine_repos_t *g_active_repos = NULL;
 // the batch being installed, and how far it is
 static const flux_install_queue_t *g_queue = NULL;
 static int g_queue_at = 0;
+
+void flux_install_keep_reasons(void) { g_keep_reasons = 1; }
+
+static int only_a_dependency(const char *name) {
+    flux_pkg_info_t info;
+    return g_keep_reasons && (flux_db_read_info(name, &info) != FLUX_ERR_NONE || info.auto_installed);
+}
 
 static int run_install(int argc, char **argv, const char *usage, flux_config_t *config);
 int flux_install(int argc, char **argv, const char *usage);
@@ -301,8 +309,7 @@ static int collect_deps(const char *pkg, collect_ctx_t *ctx, flux_install_queue_
         }
         const char *real_name = p->name; // queue/install by the real package name, not whatever capability name was asked for
 
-        // kira-base's bootstrap layer (musl, static busybox, libkmod, ...) is never flux-managed - already satisfied, not installable
-        if (strcmp(real_name, "musl") == 0 || strcmp(real_name, "busybox") == 0 || strcmp(real_name, "kmod-libs") == 0) return FLUX_ERR_NONE;
+        if (flux_is_from_base(real_name)) return FLUX_ERR_NONE;
 
         // claim real_name itself *before* resolving its own deps, not just what it resolves to - a
         // package requested directly by name (e.g. "polkit-elogind-libs" from a recipe's own runtime=
@@ -1289,7 +1296,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         int err = collect_deps(argv[i], &ctx, &queue, visited, &visited_count);
         if (err != FLUX_ERR_NONE) { alpine_repos_free(&ctx.repos); return err; }
         // asked for by name, already there: it was wanted, not only a dependency (autoremove must keep it)
-        if (!g_auto_installed && flux_db_is_installed(argv[i]))
+        if (!g_auto_installed && !g_keep_reasons && flux_db_is_installed(argv[i]))
             flux_db_set_auto_installed(argv[i], 0);
     }
 
@@ -1303,9 +1310,11 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
     // same light experience as installing one package always had
     if (queue.count == 1) {
         g_skip_deps = 1;
+        g_auto_installed = !is_requested_root(&ctx, queue.pkgs[0].name) || only_a_dependency(queue.pkgs[0].name);
         char *one_argv[] = { queue.pkgs[0].name };
         int err = flux_install(1, one_argv, "flux install <pkg>");
         g_skip_deps = 0;
+        g_auto_installed = 0;
         alpine_repos_free(&ctx.repos);
         return err;
     }
@@ -1489,7 +1498,7 @@ static int run_install(int argc, char **argv, const char *usage, flux_config_t *
         }
         flux_batch_progress_advance(queue.pkgs[i].name);
         g_queue_at = i;
-        g_auto_installed = !is_root;
+        g_auto_installed = !is_root || only_a_dependency(queue.pkgs[i].name);
         g_force = is_root ? saved_force : 0; // deps are never force-reinstalled, only roots are - same rule as the single-package path
         g_skip_deps = 1;
         char *one_argv[] = { queue.pkgs[i].name };

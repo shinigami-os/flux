@@ -35,6 +35,7 @@ int flux_upgrade(int argc, char **argv, const char *usage) {
     flux_action("Installing %d update%s found by the last check", n - 1, n == 2 ? "" : "s");
     // one batched call, same as "flux install pkg1 pkg2 ..." by hand - a plain install already reinstalls whenever the
     // version moved on, -f is only for forcing a rebuild of a package already at the latest version
+    flux_install_keep_reasons();
     int err = flux_install(n, install_argv, "flux install [-y] [-f] <pkg>");
     if (err != FLUX_ERR_NONE) {
         flux_err("failed to install one or more updates (run 'sudo flux upgrade' again to retry them)");
