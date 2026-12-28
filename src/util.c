@@ -651,33 +651,6 @@ int flux_db_is_installed(const char *name) {
     return stat(path, &st) == 0;
 }
 
-// true if another still-installed package (not `name`) also lists `path` as one of its own files -
-// e.g. gcc and libgcc both legitimately ship usr/lib/libgcc_s.so, removing one must not take it from the other
-static int file_owned_by_another_package(const char *path, const char *name) {
-    char names[FLUX_MAX_INSTALL_QUEUE][FLUX_MAX_NAME_LEN];
-    int name_count = 0;
-    flux_db_list_installed(names, FLUX_MAX_INSTALL_QUEUE, &name_count);
-
-    for (int i = 0; i < name_count; i++) {
-        if (strcmp(names[i], name) == 0) continue;
-
-        char files_path[FLUX_MAX_PATH_LEN + 8];
-        snprintf(files_path, sizeof(files_path), "/var/lib/flux/installed/%s/files", names[i]);
-        FILE *f = fopen(files_path, "r");
-        if (!f) continue;
-
-        char line[FLUX_MAX_PATH_LEN];
-        int found = 0;
-        while (fgets(line, sizeof(line), f)) {
-            strip_newline(line);
-            if (strcmp(line, path) == 0) { found = 1; break; }
-        }
-        fclose(f);
-        if (found) return 1;
-    }
-    return 0;
-}
-
 int flux_db_remove(const char *name) {
     char dir[FLUX_MAX_PATH_LEN];
     char info_path[FLUX_MAX_PATH_LEN + 8];
@@ -688,18 +661,24 @@ int flux_db_remove(const char *name) {
     snprintf(files_path, sizeof(files_path), "/var/lib/flux/installed/%s/files", name);
     flux_history_before(name, NULL, 0);
 
+    // gcc and libgcc both ship usr/lib/libgcc_s.so: removing one must not take it from the other
+    stale_list_t list = {0};
     FILE *f = fopen(files_path, "r");
     if (f) {
-        char line[512];
+        char line[FLUX_MAX_PATH_LEN];
         while (fgets(line, sizeof(line), f)) {
             strip_newline(line);
-            if (strlen(line) > 0 && !file_owned_by_another_package(line, name)) {
-                remove(line);
-                note_changed_path(line);
-            }
+            if (line[0] == '/') add_stale(&list, line);
         }
         fclose(f);
     }
+    if (list.count > 0) {
+        qsort(list.items, list.count, sizeof(*list.items), compare_stale);
+        keep_owned_by_others(&list, name);
+    }
+    for (int i = 0; i < list.count; i++)
+        if (!list.items[i].keep && unlink(list.items[i].path) == 0) note_changed_path(list.items[i].path);
+    free(list.items);
 
     char sums_path[FLUX_MAX_PATH_LEN + 16];
     snprintf(sums_path, sizeof(sums_path), "%s/checksums", dir);
@@ -1058,6 +1037,11 @@ int flux_check_file_conflicts(const char *pkg, const char **paths, int path_coun
     int name_count = 0;
     flux_db_list_installed(names, FLUX_MAX_INSTALL_QUEUE, &name_count);
 
+    const char **sorted = malloc((size_t)(path_count + 1) * sizeof(*sorted));
+    if (!sorted) return FLUX_ERR_GENERAL;
+    memcpy(sorted, paths, (size_t)path_count * sizeof(*sorted));
+    qsort(sorted, path_count, sizeof(*sorted), compare_paths);
+
     for (int i = 0; i < name_count; i++) {
         if (strcmp(names[i], pkg) == 0) continue; // own prior files, an upgrade reuses them
 
@@ -1080,21 +1064,19 @@ int flux_check_file_conflicts(const char *pkg, const char **paths, int path_coun
         char line[FLUX_MAX_PATH_LEN];
         while (fgets(line, sizeof(line), f)) {
             strip_newline(line);
-            if (line[0] == '\0') continue;
-            for (int j = 0; j < path_count; j++) {
-                if (strcmp(line, paths[j]) == 0) {
-                    char staged_path[FLUX_MAX_PATH_LEN * 2];
-                    snprintf(staged_path, sizeof(staged_path), "%s%s", staged_destdir, paths[j]);
-                    if (files_are_identical(line, staged_path)) continue;
-                    fclose(f);
-                    strncpy(owner_out, names[i], owner_outlen - 1);
-                    strncpy(colliding_path_out, line, path_outlen - 1);
-                    return FLUX_ERR_GENERAL;
-                }
-            }
+            if (!ships(sorted, path_count, line)) continue;
+            char staged_path[FLUX_MAX_PATH_LEN * 2];
+            snprintf(staged_path, sizeof(staged_path), "%s%s", staged_destdir, line);
+            if (files_are_identical(line, staged_path)) continue;
+            fclose(f);
+            free(sorted);
+            strncpy(owner_out, names[i], owner_outlen - 1);
+            strncpy(colliding_path_out, line, path_outlen - 1);
+            return FLUX_ERR_GENERAL;
         }
         fclose(f);
     }
+    free(sorted);
     return FLUX_ERR_NONE;
 }
 
