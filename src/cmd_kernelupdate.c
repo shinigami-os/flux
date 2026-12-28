@@ -57,7 +57,7 @@ static int download_signed_kernel(const char *cache_url, const char *version,
     char sig_dest[FLUX_MAX_PATH_LEN + 8];
     snprintf(sig_dest, sizeof(sig_dest), "%s.minisig", dest);
     snprintf(url, sizeof(url), "%s/kira-kernel/%s/%s.minisig", cache_url, version, filename);
-    snprintf(cmd, sizeof(cmd), "curl -fL --max-time 60 -o \"%s\" \"%s\"", sig_dest, url);
+    snprintf(cmd, sizeof(cmd), "curl -fL --retry 3 --retry-all-errors --max-time 60 -o \"%s\" \"%s\"", sig_dest, url);
     if (system(cmd) != 0) return FLUX_ERR_NETWORK;
 
     return flux_cache_verify(dest, pub_path);

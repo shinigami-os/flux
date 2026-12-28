@@ -807,17 +807,20 @@ int flux_cache_lookup(const char *key, char *path_out, size_t path_outlen) {
 
     char remote_url[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN];
     snprintf(remote_url, sizeof(remote_url), "%s/packages/%s.tar.zst", config.binary_cache_url, key);
-    char check_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN + 64];
+    char check_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN + 256];
     // this runs once per from-source package during collection, all in quick succession - a bare,
     // un-retried HEAD request treats one transient hiccup as a hard cache miss, which then pulls in
     // that package's whole build-dep chain even though the later real install finds the cache fine
-    snprintf(check_cmd, sizeof(check_cmd), "curl -sL -o /dev/null -f --head --retry 3 --retry-delay 1 --connect-timeout 5 \"%s\"", remote_url);
+    // (35, 52, 56: a connection that was cut, which --retry leaves out)
+    snprintf(check_cmd, sizeof(check_cmd),
+             "for n in 1 2 3; do curl -sL -o /dev/null -f --head --retry 3 --retry-delay 1 --connect-timeout 5 \"%s\"; "
+             "r=$?; case $r in 35|52|56) sleep 1;; *) break;; esac; done; exit $r", remote_url);
     if (system(check_cmd) != 0) return FLUX_ERR_NOT_FOUND;
 
     flux_step("remote cache hit, downloading...");
     system("mkdir -p /var/cache/flux");
 
-    char dl_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN + 64];
+    char dl_cmd[FLUX_MAX_URL_LEN + FLUX_MAX_PATH_LEN * 2 + 128];
 
     if (flux_download(remote_url, path_out) != FLUX_ERR_NONE) {
         remove(path_out);
@@ -826,7 +829,7 @@ int flux_cache_lookup(const char *key, char *path_out, size_t path_outlen) {
 
     char sig_path[FLUX_MAX_PATH_LEN + 8];
     snprintf(sig_path, sizeof(sig_path), "%s.minisig", path_out);
-    snprintf(dl_cmd, sizeof(dl_cmd), "curl -s -L -o \"%s\" \"%s/packages/%s.tar.zst.minisig\"", sig_path, config.binary_cache_url, key);
+    snprintf(dl_cmd, sizeof(dl_cmd), "curl -sfL --retry 3 --retry-all-errors -o \"%s\" \"%s/packages/%s.tar.zst.minisig\"", sig_path, config.binary_cache_url, key);
     if (system(dl_cmd) != 0) {
         remove(path_out);
         remove(sig_path);
@@ -1499,23 +1502,21 @@ static long fetch_content_length(const char *url) {
     return len;
 }
 
-// downloads url to dest via a forked, silenced curl, drawing a Kira-purple
-// progress bar in its place instead of curl's own ASCII meter - falls back
-// to a plain byte counter when the server doesn't report a Content-Length,
-// and to two static lines (no live redraw) when stdout isn't a real tty
-int flux_download(const char *url, const char *dest) {
-    long total = fetch_content_length(url);
-    const char *base = strrchr(dest, '/');
-    base = base ? base + 1 : dest;
+// curl's exit codes for a connection cut in the middle (short file, TLS, empty answer, send, receive, HTTP/2 stream):
+// the usual failure on a poor link, and the one its own --retry leaves out
+static int was_cut(int code) {
+    return code == 18 || code == 35 || code == 52 || code == 55 || code == 56 || code == 92;
+}
+
+// one curl run behind the progress bar: curl's exit code, -1 when it could not be started
+static int fetch_once(const char *url, const char *dest, const char *base, long total) {
     int tty = isatty(STDOUT_FILENO);
     const char *purple = flux_colors_enabled() ? "\033[38;2;170;0;255m" : "";
     const char *reset = flux_colors_enabled() ? "\033[0m" : "";
-
-    if (!tty) { printf("  \xe2\x86\x93 %s\n", base); fflush(stdout); } // ↓
     remove(dest); // a stale leftover at dest would otherwise flash 100% for one frame before curl truncates it
 
     pid_t pid = fork();
-    if (pid < 0) return FLUX_ERR_GENERAL;
+    if (pid < 0) return -1;
 
     if (pid == 0) {
         int devnull = open("/dev/null", O_WRONLY);
@@ -1556,13 +1557,33 @@ int flux_download(const char *url, const char *dest) {
         struct timespec ts = {0, 150000000L};
         nanosleep(&ts, NULL);
     }
-    if (w < 0) return FLUX_ERR_GENERAL;
+    if (w < 0) return -1;
 
     if (tty) printf("\r\033[K");
 
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        return FLUX_ERR_NETWORK;
-    return FLUX_ERR_NONE;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+// downloads url to dest via a forked, silenced curl, drawing a Kira-purple
+// progress bar in its place instead of curl's own ASCII meter - falls back
+// to a plain byte counter when the server doesn't report a Content-Length,
+// and to two static lines (no live redraw) when stdout isn't a real tty
+int flux_download(const char *url, const char *dest) {
+    long total = fetch_content_length(url);
+    const char *base = strrchr(dest, '/');
+    base = base ? base + 1 : dest;
+    int tty = isatty(STDOUT_FILENO);
+
+    if (!tty) { printf("  \xe2\x86\x93 %s\n", base); fflush(stdout); } // ↓
+
+    int code = fetch_once(url, dest, base, total);
+    for (unsigned again = 1; again < 3 && was_cut(code); again++) {
+        sleep(again * 2);
+        code = fetch_once(url, dest, base, total);
+    }
+    if (code == 0) return FLUX_ERR_NONE;
+    remove(dest); // half a file must not pass for a fetched one
+    return code < 0 ? FLUX_ERR_GENERAL : FLUX_ERR_NETWORK;
 }
 
 // downloads several files sequentially behind one shared progress bar (bytes
@@ -1647,6 +1668,7 @@ int flux_download_batch(const flux_download_item_t *items, int count) {
             // file isn't already sitting here (see alpine_apk_download), so this is never the
             // last chance to get it; just note it and move on to the rest of the batch
             flux_warn("failed to download %s, will retry during install", base);
+            remove(items[i].dest); // half a file must not pass for a fetched one
             any_failed = 1;
             continue;
         }
